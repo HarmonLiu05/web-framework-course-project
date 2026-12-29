@@ -48,18 +48,15 @@ class AgentWeeklySchedules {
     }
 
     @Transactional
-    public Result handle(Workspace workspace, String text, boolean genericConfirm) {
+    public Result handle(Workspace workspace, String text, boolean genericConfirm, boolean allowNewDraft) {
         boolean confirm = text.matches("^确认(?:添加|保存)每周日程[。！! ]*$");
         boolean discard = text.matches("^取消(?:每周日程)?草稿[。！! ]*$");
-        boolean request = WeeklyLanguage.request(text);
+        boolean request = allowNewDraft && WeeklyLanguage.request(text);
         if (!confirm && !genericConfirm && !discard && !request && !WeeklyLanguage.followUp(text)) return null;
         if (!confirm && !request && pending(workspace).filter(value -> !value.confirmed()).isEmpty()) return null;
 
         long userId = workspace.userId();
-        db.sql("SELECT id FROM app_user WHERE id = ? FOR UPDATE").param(userId).query(Long.class).single();
-        db.sql("SELECT user_id FROM agent_workspace WHERE user_id = ? FOR UPDATE").param(userId).query(Long.class).single();
-        if (workspaces.boundTo(userId, workspace.accountKey(), workspace.sender())
-            .filter(current -> current.threadId().equals(workspace.threadId())).isEmpty()) {
+        if (!workspaces.lockActive(workspace)) {
             return new Result("微信连接或对话已变更，请重新发送日程。", null);
         }
         var old = pending(workspace).orElse(null);

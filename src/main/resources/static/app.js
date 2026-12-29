@@ -644,13 +644,13 @@ function weeklySummary(rule) {
 
 function weeklyDetails(rule, occurrence, courses) {
   const { year, month, day } = zonedParts(new Date(), rule.zoneId);
-  const stopped = rule.stoppedAt || `${year}-${month}-${day}` > rule.lastDate;
+  const stopped = rule.stoppedAt || (rule.lastDate && `${year}-${month}-${day}` > rule.lastDate);
   const reminder = rule.leadMinutes == null ? "未设微信提醒" : !rule.reminderConnected ? "微信提醒已停用"
     : rule.leadMinutes === 0 ? "开始时提醒" : `提前 ${rule.leadMinutes} 分钟提醒`;
   modal(rule.title, `
     ${occurrence ? `<p>${h(displayTime(occurrence.startsAt))} 至 ${h(displayTime(occurrence.endsAt))}</p>` : ""}
     <p>${h(weeklySummary(rule))}</p>
-    <p>${h(rule.firstDate)} 至 ${h(rule.lastDate)} · ${h(courseName(courses, rule.courseId))}</p>
+    <p>${h(rule.firstDate)}${rule.lastDate ? ` 至 ${h(rule.lastDate)}` : " 起"} · ${h(courseName(courses, rule.courseId))}</p>
     <p>${h(reminder)}${rule.stoppedAt ? " · 已停止" : ""}</p>
     ${stopped ? "" : '<p class="hint">停止后，未来的日程和未投递的提醒将取消。</p>'}`, async () => {
       if (stopped) return;
@@ -790,7 +790,7 @@ async function schedulePage(epoch) {
         case "select-day": state.selectedDay = button.dataset.day; await update(action); break;
         case "manage-weekly":
           modal("重复日程", weekly.length ? `<div class="weekly-rule-list">${weekly.map(rule => `<div class="row">
-            <div><strong>${h(rule.title)}</strong><p class="hint">${h(weeklySummary(rule))} · 至 ${h(rule.lastDate)}
+            <div><strong>${h(rule.title)}</strong><p class="hint">${h(weeklySummary(rule))} · ${rule.lastDate ? `至 ${h(rule.lastDate)}` : "持续重复"}
               ${rule.stoppedAt ? " · 已停止" : ""}</p></div>
             <button type="button" data-action="open-weekly" data-id="${h(rule.id)}">详情</button></div>`).join("")}</div>`
             : empty("暂无重复日程。可在微信 Agent 中添加。"), () => {}, "关闭");

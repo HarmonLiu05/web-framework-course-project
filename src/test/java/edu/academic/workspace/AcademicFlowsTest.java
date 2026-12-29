@@ -679,6 +679,37 @@ class AcademicFlowsTest {
     }
 
     @Test
+    void weixinUsesTheCalendarToolForRecurringSchedulesAndCanReadWhatTheWebShows() throws Exception {
+        var owner = register("weixin_weekly_calendar_owner");
+        var other = register("weixin_weekly_calendar_other");
+        var connection = bindWeixin(owner, "weekly-calendar-weixin");
+        var otherConnection = bindWeixin(other, "weekly-calendar-weixin-other");
+        grantAgentConsent(owner);
+        grantAgentConsent(other);
+        assertThat(talk(connection, UUID.randomUUID(), LUNCH_REQUEST)).contains("每周重复");
+        assertThat(talk(otherConnection, UUID.randomUUID(), "每周")).contains("明确告诉我需要添加");
+        UUID event = UUID.randomUUID();
+        assertThat(talk(connection, event, "每周")).isEqualTo("已保存 2 条每周规则");
+        db.sql("DELETE FROM agent_turn WHERE user_id = ? AND event_id = ?").params(connection.userId(), event).update();
+        assertThat(talk(connection, event, "每周")).isEqualTo("已保存 2 条每周规则");
+        mvc.perform(get("/api/schedule/weekly").session(owner))
+            .andExpect(jsonPath("$.length()").value(2))
+            .andExpect(jsonPath("$[*].day", org.hamcrest.Matchers.containsInAnyOrder("WEDNESDAY", "THURSDAY")))
+            .andExpect(jsonPath("$[0].lastDate").isEmpty());
+        mvc.perform(get("/api/schedule/weekly").session(other)).andExpect(jsonPath("$.length()").value(0));
+        var date = LocalDate.now(ZoneId.of("Asia/Shanghai")).plusWeeks(1);
+        mvc.perform(get("/api/schedule/weekly/occurrences").session(owner)
+            .param("from", date.toString()).param("through", date.plusDays(6).toString()))
+            .andExpect(jsonPath("$.length()").value(2)).andExpect(jsonPath("$[0].title").value("吃午饭"))
+            .andExpect(jsonPath("$[1].title").value("吃午饭"));
+        assertThat(talk(connection, UUID.randomUUID(), "查看午饭日程")).isEqualTo("查到 2 次午饭");
+        assertThat(talk(connection, UUID.randomUUID(), "停止周三午饭重复")).isEqualTo("操作已保存");
+        mvc.perform(get("/api/schedule/weekly/occurrences").session(owner)
+            .param("from", date.toString()).param("through", date.plusDays(6).toString()))
+            .andExpect(jsonPath("$.length()").value(1));
+    }
+
+    @Test
     void weixinScheduleToolRequiresIntentAndResolvesCoursesForTheBoundAccount() throws Exception {
         var owner = register("schedule_course_owner");
         var other = register("schedule_course_other");
@@ -693,6 +724,13 @@ class AcademicFlowsTest {
         assertThat(talk(connection, UUID.randomUUID(), request)).isEqualTo("已保存 1 条日程");
         mvc.perform(get("/api/schedule/items").session(owner)).andExpect(jsonPath("$.length()").value(1))
             .andExpect(jsonPath("$[0].courseId").value(ownedCourse)).andExpect(jsonPath("$[0].kind").value("LAB"));
+        assertThat(talk(connection, UUID.randomUUID(), "把操作系统实验改到2030年1月2日13点")).isEqualTo("操作已保存");
+        assertThat(talk(connection, UUID.randomUUID(), "标记操作系统实验为已完成")).isEqualTo("操作已保存");
+        mvc.perform(get("/api/schedule/items").session(owner)).andExpect(jsonPath("$[0].courseId").value(ownedCourse))
+            .andExpect(jsonPath("$[0].completed").value(true))
+            .andExpect(jsonPath("$[0].dueAt").value("2030-01-02T05:00:00Z"));
+        assertThat(talk(connection, UUID.randomUUID(), "删除操作系统实验")).isEqualTo("操作已保存");
+        mvc.perform(get("/api/schedule/items").session(owner)).andExpect(jsonPath("$.length()").value(0));
         mvc.perform(get("/api/schedule/items").session(other)).andExpect(jsonPath("$.length()").value(0));
     }
 
@@ -987,7 +1025,7 @@ class AcademicFlowsTest {
                 callTool(exchange, "send_workspace_file", Map.of("name", "report.txt"));
                 return;
             }
-            if (request.path("tools").toString().contains("\"create_schedule\"") && scheduleToolReply(exchange, messages)) return;
+            if (request.path("tools").toString().contains("\"manage_schedule\"") && scheduleToolReply(exchange, messages)) return;
             if (naturalToolReply(exchange, messages)) return;
             if (messages.get(messages.size() - 1).path("content").asText().equals("检查普通对话是否包含文件正文")) {
                 String answer = messages.toString().contains("网页上传的实验要求") ? "发现文件正文" : "普通对话没有加载文件正文";
@@ -1070,7 +1108,57 @@ class AcademicFlowsTest {
             }
         }
         switch (question) {
-            case LUNCH_REQUEST -> answer(exchange, "是只加本周两天，还是每周重复？");
+            case LUNCH_REQUEST -> answer(exchange, "是只加本周两天，还是每周重复？请告诉我你的选择。");
+            case "每周" -> {
+                if (outcomes.isEmpty()) {
+                    callTool(exchange, "manage_schedule", Map.of("action", "create_weekly", "title", "吃午饭",
+                        "weekdays", List.of(3, 4), "start_time", "12:00", "duration_minutes", 60));
+                } else {
+                    var result = outcomes.getFirst();
+                    answer(exchange, result.isArray() ? "已保存 " + result.size() + " 条每周规则" : result.toString());
+                }
+            }
+            case "查看午饭日程" -> {
+                if (outcomes.isEmpty()) {
+                    callTool(exchange, "manage_schedule", Map.of("action", "list", "title", "午饭"));
+                } else {
+                    answer(exchange, "查到 " + outcomes.getFirst().path("weekly_occurrences").size() + " 次午饭");
+                }
+            }
+            case "停止周三午饭重复" -> {
+                if (outcomes.isEmpty()) {
+                    callTool(exchange, "manage_schedule", Map.of("action", "list", "title", "午饭"));
+                } else if (outcomes.size() == 1) {
+                    var rules = outcomes.getFirst().path("weekly_rules");
+                    for (var rule : rules) {
+                        if (rule.path("day").asText().equals("WEDNESDAY")) {
+                            callTool(exchange, "manage_schedule", Map.of("action", "stop_weekly",
+                                "rule_id", rule.path("id").asText()));
+                            return true;
+                        }
+                    }
+                    answer(exchange, "找不到周三规则");
+                } else {
+                    answer(exchange, outcomes.getLast().path("stopped").asBoolean() ? "操作已保存" : outcomes.getLast().toString());
+                }
+            }
+            case "把操作系统实验改到2030年1月2日13点", "标记操作系统实验为已完成", "删除操作系统实验" -> {
+                if (outcomes.isEmpty()) {
+                    callTool(exchange, "manage_schedule", Map.of("action", "list", "title", "操作系统实验",
+                        "from", "2030-01-02", "through", "2030-01-02"));
+                } else if (outcomes.size() == 1) {
+                    long id = outcomes.getFirst().path("items").path(0).path("id").asLong();
+                    var args = switch (question) {
+                        case "把操作系统实验改到2030年1月2日13点" ->
+                            Map.of("action", "update", "item_id", id, "due_at", "2030-01-02T13:00");
+                        case "标记操作系统实验为已完成" -> Map.of("action", "complete", "item_id", id, "completed", true);
+                        default -> Map.of("action", "delete", "item_id", id);
+                    };
+                    callTool(exchange, "manage_schedule", args);
+                } else {
+                    answer(exchange, outcomes.getLast().has("id") ? "操作已保存" : outcomes.getLast().toString());
+                }
+            }
             case LUNCH_CLARIFICATION, "明天中午做实验", "不要添加日程 明天中午做实验", "添加日程 操作系统实验2030年1月2日12点" -> {
                 if (!outcomes.isEmpty()) {
                     var errors = outcomes.stream().filter(outcome -> outcome.has("error")).toList();
@@ -1086,12 +1174,13 @@ class AcademicFlowsTest {
                     for (int day = 0; day < 2; day++) {
                         var date = wednesday.plusDays(day);
                         calls.add(Map.of("id", "schedule-" + UUID.randomUUID(), "type", "function",
-                            "function", Map.of("name", "create_schedule", "arguments", JSON.writeValueAsString(Map.of(
-                                "title", "吃午饭", "kind", "OTHER", "starts_at", date + "T12:00", "due_at", date + "T13:00")))));
+                            "function", Map.of("name", "manage_schedule", "arguments", JSON.writeValueAsString(Map.of(
+                                "action", "create", "title", "吃午饭", "kind", "OTHER", "starts_at", date + "T12:00",
+                                "due_at", date + "T13:00")))));
                     }
                     send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("tool_calls", calls)))));
                 } else {
-                    callTool(exchange, "create_schedule", Map.of("title", "操作系统实验", "kind", "LAB",
+                    callTool(exchange, "manage_schedule", Map.of("action", "create", "title", "操作系统实验", "kind", "LAB",
                         "course", "操作系统", "due_at", "2030-01-02T12:00"));
                 }
             }

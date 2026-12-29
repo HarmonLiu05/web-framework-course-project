@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -118,7 +119,15 @@ public class Agenda {
     }
 
     @Transactional
-    Item complete(long userId, long id, boolean completed) {
+    public Item edit(long userId, long id, Function<Item, Input> changes) {
+        var item = db.sql("SELECT * FROM agenda_item WHERE id = ? AND user_id = ? FOR UPDATE")
+            .params(id, userId).query(this::row).optional()
+            .orElseThrow(() -> ApiException.notFound("未找到此事项。"));
+        return update(userId, id, changes.apply(item));
+    }
+
+    @Transactional
+    public Item complete(long userId, long id, boolean completed) {
         if (require(userId, id).kind() == Kind.EXAM) {
             throw ApiException.badRequest("考试事项不使用任务完成状态。");
         }
@@ -127,7 +136,7 @@ public class Agenda {
         return require(userId, id);
     }
 
-    void delete(long userId, long id) {
+    public void delete(long userId, long id) {
         requireChange(db.sql("DELETE FROM agenda_item WHERE id = ? AND user_id = ?")
             .params(id, userId).update());
     }
