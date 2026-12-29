@@ -17,8 +17,8 @@ class AiController {
     }
 
     @GetMapping("/api/ai")
-    AiGateway.Availability availability() {
-        return ai.availability();
+    AiGateway.Availability availability(@AuthenticationPrincipal AcademicUser user) {
+        return ai.availability(user.id());
     }
 
     @GetMapping("/api/ai/knowledge")

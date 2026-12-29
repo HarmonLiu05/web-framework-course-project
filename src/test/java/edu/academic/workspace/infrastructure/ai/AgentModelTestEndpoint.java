@@ -12,7 +12,7 @@ public final class AgentModelTestEndpoint {
         doAnswer(invocation -> {
             Optional<?> actual = (Optional<?>) invocation.callRealMethod();
             return actual.map(AgentModels.Credentials.class::cast)
-                .map(value -> new AgentModels.Credentials(endpoint, value.model(), value.visionModel(), value.key()));
+                .map(value -> new AgentModels.Credentials(endpoint, value.model(), value.key()));
         }).when(models).credentials(userId);
     }
 }

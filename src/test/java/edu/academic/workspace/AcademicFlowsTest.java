@@ -78,6 +78,9 @@ class AcademicFlowsTest {
     private static final String LUNCH_REQUEST = "建立日程 周三周四中午12-1点吃午饭";
     private static final String LUNCH_CLARIFICATION = "只加本周这两天，不重复";
     private static final String NATURAL_SCHEDULE_REQUEST = "2030年1月2日14点到15点留给线性代数复习";
+    private static final String TIMETABLE_REQUEST = "复刻日程添加好";
+    private static final String TIMETABLE_FOLLOW_UP = "你不能自己读图去看吗";
+    private static final String TIMETABLE_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jh1sAAAAASUVORK5CYII=";
     private static final ConcurrentLinkedQueue<String> SHARED_COURSE_EVIDENCE = new ConcurrentLinkedQueue<>();
     private static final CountDownLatch LIVE_CHAT_FINISH = new CountDownLatch(1);
     private static final CountDownLatch LIVE_CHAT_STARTED = new CountDownLatch(1);
@@ -101,7 +104,6 @@ class AcademicFlowsTest {
         registry.add("academic.ai.embedding-base-url", () -> embeddingUrl() + "/");
         registry.add("academic.ai.embedding-api-key", () -> "test-embedding-key");
         registry.add("academic.ai.embedding-model", () -> EMBEDDING_MODEL);
-        registry.add("academic.ai.vision-model", () -> "test-vision");
         registry.add("academic.admin.username", () -> "admin_owner");
         registry.add("academic.admin.ai-rates", () -> "{\"127.0.0.1/gpt-4o-mini\":{\"currency\":\"USD\",\"input\":2,\"output\":4,\"cachedInput\":1}}");
     }
@@ -371,6 +373,8 @@ class AcademicFlowsTest {
             .andExpect(jsonPath("$.embedding.available").value(true))
             .andExpect(jsonPath("$.answer.provider").value("api.picpi.top"))
             .andExpect(jsonPath("$.answer.model").value("personal-chat"));
+        mvc.perform(get("/api/agent/weixin").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.model.visionModel").doesNotExist());
         mvc.perform(get("/api/ai/knowledge").session(other)).andExpect(status().isOk())
             .andExpect(jsonPath("$.answer.model").value("gpt-4o-mini"));
         mvc.perform(post(base + "/ask").session(other).with(csrf()).contentType(MediaType.APPLICATION_JSON)
@@ -794,6 +798,35 @@ class AcademicFlowsTest {
     }
 
     @Test
+    void mainModelImportsTimetableFromImageAndContinuesOnFollowUp() throws Exception {
+        var owner = register("timetable_owner");
+        var other = register("timetable_other");
+        var connection = bindWeixin(owner, "timetable-weixin-owner");
+        var peer = bindWeixin(other, "timetable-weixin-other");
+        grantAgentConsent(owner);
+        grantAgentConsent(other);
+
+        assertThat(talk(connection, UUID.randomUUID(), TIMETABLE_REQUEST)).isEqualTo("请发课表原图。");
+        UUID screenshot = UUID.randomUUID();
+        byte[] bytes = Base64.getDecoder().decode(TIMETABLE_IMAGE);
+        assertThat(agent.receiveImage(connection.userId(), connection.id(), connection.sender(), screenshot, bytes)).isTrue();
+        assertThat(agent.onImageMessage(connection.userId(), connection.id(), connection.sender(), UUID.randomUUID()))
+            .contains("已保存 2 条", "灰色卡片", "+1");
+        assertThat(talk(connection, UUID.randomUUID(), TIMETABLE_FOLLOW_UP))
+            .contains("同一张原图", "此前的导入要求");
+        mvc.perform(get("/api/schedule/items").session(owner)).andExpect(jsonPath("$.length()").value(2))
+            .andExpect(jsonPath("$[0].title").value("元旦安排"))
+            .andExpect(jsonPath("$[0].startsAt").value("2027-01-01T06:00:00Z"))
+            .andExpect(jsonPath("$[0].dueAt").value("2027-01-01T07:00:00Z"))
+            .andExpect(jsonPath("$[1].startsAt").value("2026-12-29T02:00:00Z"));
+        assertThat(talk(peer, UUID.randomUUID(), TIMETABLE_FOLLOW_UP)).contains("重新发送");
+        mvc.perform(get("/api/schedule/items").session(other)).andExpect(jsonPath("$.length()").value(0));
+        talk(connection, UUID.randomUUID(), "新对话");
+        assertThat(talk(connection, UUID.randomUUID(), TIMETABLE_FOLLOW_UP)).contains("重新发送");
+        mvc.perform(get("/api/schedule/items").session(owner)).andExpect(jsonPath("$.length()").value(2));
+    }
+
+    @Test
     void reminderResumesOnNewWeixinContextAndIsNotDispatchedTwice() throws Exception {
         String base = "/api/agent/weixin/reminders";
         MockHttpSession owner = register("reminder_owner");
@@ -993,7 +1026,7 @@ class AcademicFlowsTest {
                 return;
             }
             JsonNode messages = request.path("messages");
-            String latest = messages.get(messages.size() - 1).path("content").asText();
+            String latest = messageText(messages.get(messages.size() - 1));
             if (request.path("tools").toString().contains("search_course_knowledge")) {
                 switch (latest) {
                     case "你好" -> {
@@ -1038,6 +1071,7 @@ class AcademicFlowsTest {
                 callTool(exchange, "send_workspace_file", Map.of("name", "report.txt"));
                 return;
             }
+            if (timetableReply(exchange, request, messages)) return;
             if (request.path("tools").toString().contains("\"manage_schedule\"") && scheduleToolReply(exchange, messages)) return;
             if (naturalToolReply(exchange, messages)) return;
             if (messages.get(messages.size() - 1).path("content").asText().equals("检查普通对话是否包含文件正文")) {
@@ -1086,16 +1120,8 @@ class AcademicFlowsTest {
                 + ("UNDO 无效引用".equals(knowledgeRequest.path("question").asText()) ? 999 : 1) + "]}";
         } else if (request.path("messages").path(0).path("content").asText().startsWith("用通用知识回答")) {
             response = "这是根据通用知识给出的回答。";
-        } else if ("Bearer test-agent-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))
-            && message.path(1).path("image_url").path("url").asText("").startsWith("data:image/png;base64,")) {
-            if (request.path("response_format").isMissingNode()) {
-                response = "原图已读取";
-            } else if (request.path("messages").path(0).path("content").asText().contains("复核截图")) {
-                response = "{\"title\":\"报告截图\",\"kind\":\"LAB\",\"dueEvidence\":\"12月30日 20:00\"}";
-            } else {
-                response = "{\"title\":\"报告截图\",\"kind\":\"LAB\"}";
-            }
-        } else if ("test-vision".equals(request.path("model").asText()) && message.path(1).path("image_url").isObject()) {
+        } else if ("gpt-4o-mini".equals(request.path("model").asText()) && message.path(1).path("image_url").isObject()
+            && request.path("messages").path(0).path("content").asText().startsWith("你是学业通知字段提取器")) {
             response = """
                 {"title":"期末考试","kind":"EXAM","startsAt":"2030-12-30T14:00:00",
                  "startEvidence":"2030年12月30日14:00","location":"教学楼101"}
@@ -1110,12 +1136,45 @@ class AcademicFlowsTest {
         send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", response)))));
     }
 
+    private static boolean timetableReply(HttpExchange exchange, JsonNode request, JsonNode messages) throws IOException {
+        JsonNode user = JSON.missingNode();
+        JsonNode outcome = JSON.missingNode();
+        for (var message : messages) {
+            if (message.path("role").asText().equals("user")) user = message;
+            if (message.path("role").asText().equals("tool")) outcome = JSON.readTree(message.path("content").asText());
+        }
+        String text = messageText(user);
+        boolean fullContext = "gpt-4o-mini".equals(request.path("model").asText())
+            && hasUserMessage(messages, TIMETABLE_REQUEST)
+            && imageUrl(user).equals("data:image/png;base64," + TIMETABLE_IMAGE)
+            && request.path("tools").toString().contains("\"create_many\"");
+        switch (text) {
+            case TIMETABLE_REQUEST -> answer(exchange, "请发课表原图。");
+            case "［用户发来截图］" -> {
+                if (!fullContext) {
+                    answer(exchange, "缺少主模型、原图或此前的导入要求。");
+                } else if (outcome.isMissingNode()) {
+                    callTool(exchange, "manage_schedule", Map.of("action", "create_many", "items", List.of(
+                        Map.of("title", "数据库系统", "starts_at", "2026-12-29T10:00", "due_at", "2026-12-29T11:45"),
+                        Map.of("title", "元旦安排", "starts_at", "2027-01-01T14:00", "due_at", "2027-01-01T15:00"))));
+                } else {
+                    answer(exchange, "已保存 " + outcome.path("saved").size() + " 条。请补发灰色卡片及展开 +1 的详情。");
+                }
+            }
+            case TIMETABLE_FOLLOW_UP -> answer(exchange, fullContext
+                ? "我看到了同一张原图和此前的导入要求。灰色卡片与 +1 仍需补充。"
+                : "请重新发送课表截图。");
+            default -> { return false; }
+        }
+        return true;
+    }
+
     private static boolean scheduleToolReply(HttpExchange exchange, JsonNode messages) throws IOException {
         String question = "";
         var outcomes = new ArrayList<JsonNode>();
         for (var message : messages) {
             switch (message.path("role").asText()) {
-                case "user" -> question = message.path("content").asText();
+                case "user" -> question = messageText(message);
                 case "tool" -> outcomes.add(JSON.readTree(message.path("content").asText()));
                 default -> { }
             }
@@ -1258,7 +1317,7 @@ class AcademicFlowsTest {
         JsonNode toolResult = JSON.missingNode();
         for (var message : messages) {
             if ("user".equals(message.path("role").asText())) {
-                question = message.path("content").asText();
+                question = messageText(message);
                 toolResult = JSON.missingNode();
             } else if ("tool".equals(message.path("role").asText())) {
                 toolResult = JSON.readTree(message.path("content").asText());
@@ -1330,17 +1389,12 @@ class AcademicFlowsTest {
                     answer(exchange, "请告诉我你在问哪个概念。");
                 }
             }
-            case "截图里写了什么？" -> {
-                if (messages.path(0).path("content").asText().contains("当前有最近的截图：有")) {
-                    callTool(exchange, "read_workspace_image", Map.of());
-                } else {
-                    answer(exchange, "请重新发送要看的截图。");
-                }
-            }
+            case "截图里写了什么？" -> answer(exchange, imageUrl(messages.get(messages.size() - 1)).isEmpty()
+                ? "请重新发送要看的截图。" : "原图已读取");
             case "截止时间就在图里，你看不到吗？" ->
-                callTool(exchange, "extract_notice_draft", Map.of("retry", true));
+                callTool(exchange, "extract_notice_draft", Map.of("title", "报告截图", "kind", "LAB", "dueEvidence", "12月30日 20:00"));
             case "确认添加" -> answer(exchange, "当前对话没有可确认的草稿。");
-            case "帮我加一下" -> callTool(exchange, "extract_notice_draft", Map.of());
+            case "帮我加一下" -> callTool(exchange, "extract_notice_draft", Map.of("title", "报告截图", "kind", "LAB"));
             case "截止时间是2030年1月2日20:00" -> callTool(exchange, "amend_notice_draft",
                 Map.of("time", "2030-01-02T20:00", "time_evidence", "2030年1月2日20:00"));
             default -> { return false; }
@@ -1350,9 +1404,18 @@ class AcademicFlowsTest {
 
     private static boolean hasUserMessage(JsonNode messages, String text) {
         for (var message : messages) {
-            if (message.path("role").asText().equals("user") && message.path("content").asText().equals(text)) return true;
+            if (message.path("role").asText().equals("user") && messageText(message).equals(text)) return true;
         }
         return false;
+    }
+
+    private static String messageText(JsonNode message) {
+        var content = message.path("content");
+        return content.isArray() ? content.path(0).path("text").asText() : content.asText();
+    }
+
+    private static String imageUrl(JsonNode message) {
+        return message.path("content").path(1).path("image_url").path("url").asText();
     }
 
     private static void callTool(HttpExchange exchange, String name, Map<String, ?> arguments) throws IOException {

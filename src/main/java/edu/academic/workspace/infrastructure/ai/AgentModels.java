@@ -1,5 +1,6 @@
 package edu.academic.workspace.infrastructure.ai;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import edu.academic.workspace.common.ApiException;
 import edu.academic.workspace.weixin.WeixinCredentialCipher;
 import jakarta.validation.constraints.NotBlank;
@@ -26,13 +27,13 @@ public class AgentModels {
         }
     }
 
+    @JsonIgnoreProperties("visionModel")
     public record Input(@NotNull Provider provider,
                         @NotBlank @Size(max = 160) @Pattern(regexp = "[a-zA-Z0-9_.:/-]+") String model,
-                        @Size(max = 160) @Pattern(regexp = "[a-zA-Z0-9_.:/-]*") String visionModel,
                         @Size(max = 1024) @Pattern(regexp = "[!-~]*") String apiKey) {}
-    public record View(Provider provider, String model, String visionModel, boolean enabled) {}
-    record Credentials(URI url, String model, String visionModel, String key) {}
-    private record Saved(Provider provider, String model, String visionModel, UUID id, byte[] encrypted, boolean enabled) {}
+    public record View(Provider provider, String model, boolean enabled) {}
+    record Credentials(URI url, String model, String key) {}
+    private record Saved(Provider provider, String model, UUID id, byte[] encrypted, boolean enabled) {}
     private static final String PURPOSE = "agent-model-api-key";
 
     private final JdbcClient db;
@@ -44,8 +45,8 @@ public class AgentModels {
     }
 
     public Optional<View> view(long userId) {
-        return db.sql("SELECT provider, model, vision_model, enabled FROM agent_model WHERE user_id = ?").param(userId)
-            .query((rs, row) -> new View(Provider.valueOf(rs.getString(1)), rs.getString(2), rs.getString(3), rs.getBoolean(4)))
+        return db.sql("SELECT provider, model, enabled FROM agent_model WHERE user_id = ?").param(userId)
+            .query((rs, row) -> new View(Provider.valueOf(rs.getString(1)), rs.getString(2), rs.getBoolean(3)))
             .optional();
     }
 
@@ -62,9 +63,9 @@ public class AgentModels {
             key = cipher.seal(userId, id, PURPOSE, input.apiKey());
         }
         db.sql("""
-            MERGE INTO agent_model(user_id, provider, model, vision_model, key_id, key_encrypted, enabled)
-            KEY(user_id) VALUES (?, ?, ?, ?, ?, ?, TRUE)
-            """).params(userId, input.provider().name(), input.model(), input.visionModel(), id, key).update();
+            MERGE INTO agent_model(user_id, provider, model, key_id, key_encrypted, enabled)
+            KEY(user_id) VALUES (?, ?, ?, ?, ?, TRUE)
+            """).params(userId, input.provider().name(), input.model(), id, key).update();
     }
 
     public void usePlatform(long userId) {
@@ -77,13 +78,12 @@ public class AgentModels {
 
     Optional<Credentials> credentials(long userId) {
         return find(userId).filter(Saved::enabled).map(value -> new Credentials(value.provider().url, value.model(),
-            value.visionModel() == null || value.visionModel().isBlank() ? value.model() : value.visionModel(),
             cipher.open(userId, value.id(), PURPOSE, value.encrypted())));
     }
 
     private Optional<Saved> find(long userId) {
-        return db.sql("SELECT provider, model, vision_model, key_id, key_encrypted, enabled FROM agent_model WHERE user_id = ?")
-            .param(userId).query((rs, row) -> new Saved(Provider.valueOf(rs.getString(1)), rs.getString(2), rs.getString(3),
-                rs.getObject(4, UUID.class), rs.getBytes(5), rs.getBoolean(6))).optional();
+        return db.sql("SELECT provider, model, key_id, key_encrypted, enabled FROM agent_model WHERE user_id = ?")
+            .param(userId).query((rs, row) -> new Saved(Provider.valueOf(rs.getString(1)), rs.getString(2),
+                rs.getObject(3, UUID.class), rs.getBytes(4), rs.getBoolean(5))).optional();
     }
 }

@@ -29,7 +29,6 @@ academic:
     base-url: "${ACADEMIC_AI_BASE_URL:https://api.openai.com/v1}"
     api-key: "${ACADEMIC_AI_API_KEY:}"
     chat-model: "${ACADEMIC_AI_CHAT_MODEL:gpt-4o-mini}"
-    vision-model: "${ACADEMIC_AI_VISION_MODEL:gpt-4o-mini}"
     embedding-base-url: "${ACADEMIC_EMBEDDING_BASE_URL:}"
     embedding-api-key: "${ACADEMIC_EMBEDDING_API_KEY:}"
     embedding-model: "${ACADEMIC_EMBEDDING_MODEL:${ACADEMIC_AI_EMBEDDING_MODEL:text-embedding-3-small}}"

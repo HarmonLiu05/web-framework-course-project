@@ -36,7 +36,6 @@ class AcademicTools {
     static final String PERSONAL_REMINDER = "create_reminder";
     static final String EXTRACT = "extract_notice_draft";
     static final String AMEND = "amend_notice_draft";
-    static final String READ_IMAGE = "read_workspace_image";
     private static final Pattern TIME_EVIDENCE = Pattern.compile(
         "(?:[0-9零〇一二三四五六七八九十两]{1,2}\\s*[点时時]|[0-9]{1,2}[:：][0-9]{2})");
     private static final Pattern DATE_EVIDENCE = Pattern.compile(
@@ -60,13 +59,11 @@ class AcademicTools {
     private final WeixinReminders reminders;
     private final AgentPersonalReminders personalReminders;
     private final AgentNotices notices;
-    private final NoticeExtraction extraction;
     private final ScheduleTool schedule;
 
     AcademicTools(DeadlineTool deadlines, WorkspaceFiles files, Courses courses, KnowledgeAnswers knowledge, Agenda agenda,
                   Accounts accounts, WeixinReminders reminders, AgentPersonalReminders personalReminders,
-                  AgentNotices notices, NoticeExtraction extraction,
-                  ScheduleTool schedule) {
+                  AgentNotices notices, ScheduleTool schedule) {
         this.deadlines = deadlines;
         this.files = files;
         this.courses = courses;
@@ -76,7 +73,6 @@ class AcademicTools {
         this.reminders = reminders;
         this.personalReminders = personalReminders;
         this.notices = notices;
-        this.extraction = extraction;
         this.schedule = schedule;
     }
 
@@ -101,10 +97,17 @@ class AcademicTools {
                 List.of("message")),
             ScheduleTool.DEFINITION));
         if (recentImage) {
-            tools.add(definition(READ_IMAGE, "回答用户对刚收到的截图内容的提问。", Map.of(), List.of()));
-            tools.add(definition(EXTRACT, "从刚收到的通知截图提取日程草稿，不保存日程。",
-                Map.of("retry", Map.of("type", "boolean", "description", "用户要求重新核对截图或补看草稿遗漏字段时为 true")),
-                List.of()));
+            tools.add(definition(EXTRACT, "把主模型已从原图读出的单条通知写成待确认草稿。此工具只保存字段。"
+                    + "课表等多条事项使用 manage_schedule 的 create_many。看不清标题时先追问。",
+                Map.ofEntries(Map.entry("title", string("从单条通知读出的事项标题")),
+                    Map.entry("courseName", string("明确显示的课程名")),
+                    Map.entry("kind", Map.of("type", "string", "enum", List.of("ASSIGNMENT", "LAB", "EXAM", "OTHER"))),
+                    Map.entry("dueAt", string("明确的截止时间 YYYY-MM-DDTHH:mm")),
+                    Map.entry("startsAt", string("明确的开始时间 YYYY-MM-DDTHH:mm")),
+                    Map.entry("dueEvidence", string("逐字摘录对应截止时刻原文")),
+                    Map.entry("startEvidence", string("逐字摘录对应开始时刻原文")),
+                    Map.entry("location", string("明确显示的地点")),
+                    Map.entry("requirements", string("明确显示的要求"))), List.of("title")));
         }
         if (pendingDraft) {
             tools.add(definition(AMEND, "根据用户这条消息补充通知草稿，仍需用户确认。",
@@ -149,7 +152,7 @@ class AcademicTools {
         return new Output(Map.of("name", file.entry().name()), List.of(), "已发回原件「" + file.entry().name() + "」。");
     }
 
-    Output execute(Workspace workspace, UUID event, Instant receivedAt, String question, String tool, JsonNode args,
+    Output execute(Workspace workspace, UUID event, Instant receivedAt, String question, UUID image, String tool, JsonNode args,
                    Set<Long> referencedIds) {
         long userId = workspace.userId();
         if (args == null || !args.isObject()) throw invalid();
@@ -169,8 +172,7 @@ class AcademicTools {
             case REMIND -> remind(workspace, event, args, referencedIds);
             case PERSONAL_REMINDER -> remindPersonal(workspace, event, receivedAt, args);
             case ScheduleTool.NAME -> new Output(schedule.execute(workspace, event, args));
-            case EXTRACT -> extract(workspace, event, args);
-            case READ_IMAGE -> readImage(workspace, question, args);
+            case EXTRACT -> saveNoticeDraft(workspace, event, receivedAt, image, args);
             case AMEND -> amend(workspace, question, args);
             default -> throw invalid();
         };
@@ -257,14 +259,13 @@ class AcademicTools {
             + LOCAL_TIME.format(reminder.dueAt().atZone(accounts.zone(workspace.userId()))));
     }
 
-    private Output extract(Workspace workspace, UUID event, JsonNode args) {
-        allow(args, "retry");
-        if (args.has("retry") && !args.path("retry").isBoolean()) throw invalid();
-        boolean retry = args.path("retry").asBoolean(false);
-        var image = notices.recentImage(workspace)
-            .orElseThrow(() -> ApiException.badRequest("请重新发一张通知截图。"));
-        var pending = retry ? extractImage(workspace, image, event, true)
-            : notices.pending(workspace).orElseGet(() -> extractImage(workspace, image, event, false));
+    private Output saveNoticeDraft(Workspace workspace, UUID event, Instant receivedAt, UUID image, JsonNode args) {
+        allow(args, "title", "courseName", "kind", "dueAt", "startsAt", "dueEvidence", "startEvidence",
+            "location", "requirements");
+        if (image == null) throw ApiException.badRequest("请重新发一张通知截图。");
+        if (optional(args, "title", 200).isBlank()) throw ApiException.badRequest("请指定通知的标题。");
+        int year = receivedAt.atZone(accounts.zone(workspace.userId())).getYear();
+        var pending = notices.saveDraft(workspace, image, event, NoticeExtraction.imageDraft(args, year));
         return new Output(pending, List.of(), pending.preview());
     }
 
@@ -295,19 +296,6 @@ class AcademicTools {
         }
         var result = personalReminders.create(workspace, event, message, due);
         return new Output(Map.of("dueAt", due), List.of(), result.answer());
-    }
-
-    private Output readImage(Workspace workspace, String question, JsonNode args) {
-        allow(args);
-        var image = notices.recentImage(workspace)
-            .orElseThrow(() -> ApiException.badRequest("请重新发送要看的截图。"));
-        String answer = extraction.answerAgentImage(workspace.userId(), files.file(workspace.userId(), image).bytes(), question);
-        return new Output(Map.of("imageId", image), List.of(), answer);
-    }
-
-    private AgentNotices.Pending extractImage(Workspace workspace, UUID image, UUID event, boolean retry) {
-        var file = files.file(workspace.userId(), image);
-        return notices.extract(workspace, image, event, extraction.extractAgentImage(workspace.userId(), file.bytes(), retry), retry);
     }
 
     private Output amend(Workspace workspace, String question, JsonNode args) {

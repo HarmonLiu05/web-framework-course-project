@@ -104,7 +104,7 @@ class AgentNotices {
     }
 
     @Transactional
-    public Pending extract(Workspace workspace, UUID image, UUID event, Draft draft, boolean retry) {
+    public Pending saveDraft(Workspace workspace, UUID image, UUID event, Draft draft) {
         lock(workspace, true);
         if (recentImage(workspace).filter(image::equals).isEmpty()) {
             throw ApiException.conflict("截图已更换或过期，请重新发送截图。");
@@ -115,7 +115,6 @@ class AgentNotices {
         var existing = pending(workspace);
         if (existing.isPresent()) {
             Pending current = existing.get();
-            if (!retry) return current;
             Draft old = current.draft();
             Draft updated = NoticeExtraction.withMissing(prefer(old.courseName(), draft.courseName()),
                 prefer(old.title(), draft.title()), prefer(old.kind(), draft.kind()), prefer(old.dueAt(), draft.dueAt()),

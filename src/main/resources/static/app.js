@@ -378,7 +378,7 @@ async function agentPage(epoch) {
     `<div class="controls"><button type="button" id="agent-scan" class="primary">${status.bound ? "重新扫码" : "扫码绑定"}</button>
       ${status.bound ? '<button type="button" id="agent-unlink">解除微信绑定</button>' : ""}</div>`;
   const settings = `<label class="check"><input type="checkbox" id="agent-consent" ${status.modelConsent ? "checked" : ""}>
-    允许 AI 使用当前问题、近期对话、工作区笔记和相关日程。提出相应请求时，AI 也会接收选中的文件节选、课程资料节选或通知截图。</label>`;
+    允许主模型读取当前问题、近期对话、当前微信会话的最近截图、工作区笔记和相关日程。查询文件或课件时，也会发送相关节选。</label>`;
   const model = status.model;
   const providers = { PICPI: "PicPi", DEEPSEEK: "DeepSeek", OPENAI: "OpenAI", DASHSCOPE: "阿里云百炼" };
   const providerOptions = Object.entries(providers).map(([id, name]) =>
@@ -406,8 +406,7 @@ async function agentPage(epoch) {
       </select></label>
       <fieldset class="agent-model-fields form-stack" id="agent-model-fields" ${model?.enabled ? "" : "hidden disabled"}>
         <label>服务商<select name="provider">${providerOptions}</select></label>
-        <label>对话模型<input name="model" value="${h(model?.model || "")}" maxlength="160" required></label>
-        <label>多模态模型（可选）<input name="visionModel" value="${h(model?.visionModel || "")}" placeholder="留空时使用对话模型" maxlength="160"></label>
+        <label>主模型<input name="model" value="${h(model?.model || "")}" maxlength="160" required></label>
         <label>API Key<input name="apiKey" type="password" autocomplete="new-password" maxlength="1024"
           placeholder="${model ? "留空保留当前服务商的密钥" : "首次配置请输入 API Key"}"></label>
       </fieldset>

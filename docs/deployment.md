@@ -58,7 +58,7 @@ $jar = Join-Path $runtime 'study-release.jar'
 | `embedding.local.json` | 同名字段对应 `ACADEMIC_EMBEDDING_BASE_URL`、`ACADEMIC_EMBEDDING_MODEL`、`ACADEMIC_EMBEDDING_API_KEY`。Workers AI 设置见 [README](../README.md#课程知识库向量服务) |
 | `admin.local.json` | `username`、可选 `rates` 对应 `ACADEMIC_ADMIN_USERNAME`、`ACADEMIC_AI_RATES_JSON`。启用公网注册前须核实管理员账号的归属 |
 
-如需设置通用 AI 回退值，通过同一运行环境提供 `ACADEMIC_AI_BASE_URL`、`ACADEMIC_AI_API_KEY`、`ACADEMIC_AI_CHAT_MODEL` 和 `ACADEMIC_AI_VISION_MODEL`。用户在应用里保存的对话模型配置由工作台管理。运行身份和目录保持固定，确保 AI 和微信配置能在重启后解密。
+如需设置主模型回退值，通过同一运行环境提供 `ACADEMIC_AI_BASE_URL`、`ACADEMIC_AI_API_KEY` 和 `ACADEMIC_AI_CHAT_MODEL`。同一个主模型处理文字、图片和工具调用。用户在应用里保存的主模型配置由工作台管理。运行身份和目录保持固定，确保 AI 和微信配置能在重启后解密。
 
 - H2 文件为项目根目录下的 `data/academic.mv.db`。账号、课程资料、工作区附件及微信相关业务数据在数据库中。禁止两个进程同时打开生产库。
 - 微信状态默认在 `data/weixin/`。凭据解密依赖原有 `credential.key`，如果设置了 `ACADEMIC_WEIXIN_STATE_KEY`，须保留原密钥来源。微信机器人由应用主动出站轮询。

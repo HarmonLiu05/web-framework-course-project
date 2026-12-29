@@ -25,23 +25,39 @@ import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 @Component
 class ScheduleTool {
     static final String NAME = "manage_schedule";
+    static final int MAX_ARGUMENTS = 16_000;
+    private static final int MAX_BATCH = 32;
+    private static final Map<String, ?> TIMETABLE_ITEM = Map.of(
+        "type", "object", "additionalProperties", false, "required", List.of("title", "starts_at", "due_at"),
+        "properties", Map.of("title", string("截图格子或用户明确给出的标题"),
+            "starts_at", string("明确的开始日期及时间 YYYY-MM-DDTHH:mm"),
+            "due_at", string("明确的结束日期及时间 YYYY-MM-DDTHH:mm"),
+            "kind", Map.of("type", "string", "enum", List.of("ASSIGNMENT", "LAB", "EXAM", "OTHER")),
+            "course", string("账号内确已存在的课程全名；未知时省略"),
+            "location", string("能确认的地点，可省略")));
+
     static final Map<String, ?> DEFINITION = definition(NAME, """
         读写网页「学业日程」的数据。list 查普通事项、每周规则及其实际日期；create 新增一次性事项；
+        create_many 按一张课表的明确日期批量添加多条一次性事项，每格一条，跳过无法确认的格子，不自动每周重复；
         create_weekly 新增每周重复事项；update 修改普通事项；complete 更改完成状态；delete 删除普通事项；
         stop_weekly 停止某条重复规则。只在用户明确要求时写入，操作已有事项前用 list 唯一定位目标。
         """, Map.ofEntries(
         Map.entry("action", Map.of("type", "string", "enum",
-            List.of("list", "create", "create_weekly", "update", "complete", "delete", "stop_weekly"))),
+            List.of("list", "create", "create_many", "create_weekly", "update", "complete", "delete", "stop_weekly"))),
+        Map.entry("items", Map.of("type", "array", "minItems", 1, "maxItems", MAX_BATCH, "items", TIMETABLE_ITEM,
+            "description", "create_many 的事项。只传标题、开始和结束都已确认的格子")),
         Map.entry("item_id", Map.of("type", "integer", "description", "普通事项的 id")),
         Map.entry("rule_id", string("重复规则的 UUID")),
         Map.entry("title", string("事项标题；list 时可用标题关键词")),
@@ -91,6 +107,7 @@ class ScheduleTool {
                 allow(args, "action", "title", "kind", "course", "starts_at", "due_at", "location", "requirements");
                 yield agenda.create(userId, itemInput(workspace, event, zone, args, null));
             }
+            case "create_many" -> createMany(workspace, event, zone, args);
             case "create_weekly" -> createWeekly(workspace, event, zone, args);
             case "update" -> {
                 allow(args, "action", "item_id", "title", "kind", "course", "starts_at", "due_at", "location", "requirements");
@@ -115,6 +132,36 @@ class ScheduleTool {
             }
             default -> throw invalid();
         };
+    }
+
+    private Object createMany(Workspace workspace, UUID event, ZoneId zone, JsonNode args) {
+        allow(args, "action", "items");
+        var items = args.path("items");
+        if (!items.isArray() || items.isEmpty() || items.size() > MAX_BATCH) throw invalid();
+        var batch = new ArrayList<Agenda.Input>(items.size());
+        for (var item : items) {
+            if (!item.isObject()) throw invalid();
+            allow(item, "title", "kind", "course", "starts_at", "due_at", "location");
+            required(item, "starts_at", 25);
+            required(item, "due_at", 25);
+            var input = itemInput(workspace, event, zone, item, null);
+            if (!input.dueAt().isAfter(input.startsAt())) {
+                throw ApiException.badRequest("课表事项的结束时间必须晚于开始时间。");
+            }
+            batch.add(input);
+        }
+        var saved = new LinkedHashMap<Long, Agenda.Item>();
+        var duplicates = new ArrayList<Map<String, ?>>();
+        for (var input : batch) {
+            try {
+                var item = agenda.create(workspace.userId(), input);
+                saved.put(item.id(), item);
+            } catch (ApiException ex) {
+                if (ex.status() != HttpStatus.CONFLICT) throw ex;
+                duplicates.add(Map.of("title", input.title(), "starts_at", input.startsAt(), "due_at", input.dueAt()));
+            }
+        }
+        return Map.of("saved", List.copyOf(saved.values()), "duplicates", duplicates);
     }
 
     private Object list(long userId, ZoneId zone, JsonNode args) {

@@ -50,7 +50,6 @@ public class AiGateway {
     private final AiSettings settings;
     private final ObjectMapper json;
     private final OkHttpClient chatTransport = new OkHttpClient.Builder().followRedirects(false).build();
-    private final Optional<OpenAIClient> chatClient;
     private final Optional<OpenAIClient> agentClient;
     private final RestClient embeddingClient;
     private final AgentModels agentModels;
@@ -65,13 +64,11 @@ public class AiGateway {
         var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(35));
         this.embeddingClient = client(factory, embeddingBaseUrl(), settings.embeddingApiKey());
-        this.chatClient = configuredClient(settings.baseUrl(), settings.apiKey());
         this.agentClient = configuredClient(settings.agentBaseUrl(), settings.agentApiKey());
     }
 
     @PreDestroy
     void close() {
-        chatClient.ifPresent(OpenAIClient::close);
         agentClient.ifPresent(OpenAIClient::close);
         chatTransport.dispatcher().executorService().shutdown();
         chatTransport.connectionPool().evictAll();
@@ -89,8 +86,9 @@ public class AiGateway {
             .build();
     }
 
-    public Availability availability() {
-        return new Availability(!settings.apiKey().isBlank(), settings.baseUrl().getAuthority());
+    public Availability availability(long userId) {
+        var answer = answerAvailability(userId);
+        return new Availability(answer.available(), answer.provider());
     }
 
     public boolean agentAvailable(long userId) {
@@ -114,12 +112,6 @@ public class AiGateway {
         }
     }
 
-    public void requireAvailable() {
-        if (settings.apiKey().isBlank()) {
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "AI 服务尚未配置。");
-        }
-    }
-
     public String embeddingProfile() {
         return embeddingBaseUrl() + "|" + settings.embeddingModel();
     }
@@ -132,40 +124,15 @@ public class AiGateway {
         return settings.minimumSimilarity();
     }
 
-    public JsonNode chatJson(long userId, String instructions, Object content, boolean vision) {
-        requireAvailable();
-        String host = settings.baseUrl().getHost();
-        var params = chatParams(vision ? settings.visionModel() : settings.chatModel(), messages(instructions, content))
-            .responseFormat(ResponseFormatJsonObject.builder().build());
-        return jsonAnswer(chatCompletion(userId, chatClient.orElseThrow(), host, false, params, null));
-    }
-
     public JsonNode agentAnswerJson(long userId, String instructions, Object content) {
         return agentAnswerJson(userId, instructions, content, null);
     }
 
     public JsonNode agentAnswerJson(long userId, String instructions, Object content, Consumer<String> deltas) {
-        return agentJson(userId, instructions, content, false, deltas);
-    }
-
-    public JsonNode agentVisionJson(long userId, String instructions, Object content) {
-        return agentJson(userId, instructions, content, true, null);
-    }
-
-    private JsonNode agentJson(long userId, String instructions, Object content, boolean vision, Consumer<String> deltas) {
         var model = agentModel(userId);
-        var params = agentParams(model, vision ? model.vision() : model.chat(), messages(instructions, content))
+        var params = agentParams(model, messages(instructions, content))
             .responseFormat(ResponseFormatJsonObject.builder().build());
         return jsonAnswer(chatCompletion(userId, model.client(), model.host(), model.ownKey(), params, deltas));
-    }
-
-    public String agentImageAnswer(long userId, String instructions, Object content) {
-        var model = agentModel(userId);
-        var params = agentParams(model, model.vision(), messages(instructions, content));
-        String answer = chatCompletion(userId, model.client(), model.host(), model.ownKey(), params, null)
-            .path("choices").path(0).path("message").path("content").asText("").strip();
-        if (answer.isBlank()) throw invalidResponse();
-        return answer;
     }
 
     private JsonNode jsonAnswer(JsonNode response) {
@@ -187,7 +154,7 @@ public class AiGateway {
 
     public JsonNode chatWithTools(long userId, List<?> messages, List<?> tools, Consumer<String> deltas) {
         var model = agentModel(userId);
-        var params = agentParams(model, model.chat(), messages);
+        var params = agentParams(model, messages);
         if (!tools.isEmpty()) {
             params.tools(json.convertValue(tools, CHAT_TOOLS));
         }
@@ -225,7 +192,7 @@ public class AiGateway {
         }
     }
 
-    private record AgentModel(OpenAIClient client, String host, String chat, String vision, boolean ownKey) {}
+    private record AgentModel(OpenAIClient client, String host, String name, boolean ownKey) {}
 
     private Optional<OpenAIClient> configuredClient(URI url, String key) {
         return key.isBlank() ? Optional.empty() : Optional.of(providerClient(url, key));
@@ -248,25 +215,21 @@ public class AiGateway {
         if (custom.isPresent()) {
             var model = custom.get();
             return new AgentModel(providerClient(model.url(), model.key()), model.url().getHost(),
-                model.model(), model.visionModel(), true);
+                model.model(), true);
         }
         if (settings.agentApiKey().isBlank()) {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "微信 Agent 的 AI 服务尚未配置。");
         }
         return new AgentModel(agentClient.orElseThrow(), settings.agentBaseUrl().getHost(),
-            settings.agentChatModel(), settings.agentChatModel(), false);
+            settings.agentChatModel(), false);
     }
 
-    private ChatCompletionCreateParams.Builder agentParams(AgentModel model, String modelName, List<?> messages) {
-        var params = chatParams(modelName, messages);
+    private ChatCompletionCreateParams.Builder agentParams(AgentModel model, List<?> messages) {
+        var params = ChatCompletionCreateParams.builder().model(model.name()).messages(json.convertValue(messages, CHAT_MESSAGES));
         if ("api.deepseek.com".equalsIgnoreCase(model.host())) {
             params.putAdditionalBodyProperty("thinking", JsonValue.from(Map.of("type", "disabled")));
         }
         return params;
-    }
-
-    private ChatCompletionCreateParams.Builder chatParams(String model, List<?> messages) {
-        return ChatCompletionCreateParams.builder().model(model).messages(json.convertValue(messages, CHAT_MESSAGES));
     }
 
     private static List<?> messages(String instructions, Object content) {
