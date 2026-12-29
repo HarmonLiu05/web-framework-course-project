@@ -335,7 +335,7 @@ async function agentPage(epoch) {
       <fieldset class="agent-model-fields form-stack" id="agent-model-fields" ${model?.enabled ? "" : "hidden disabled"}>
         <label>服务商<select name="provider">${providerOptions}</select></label>
         <label>对话模型<input name="model" value="${h(model?.model || "")}" maxlength="160" required></label>
-        <label>截图模型（可选）<input name="visionModel" value="${h(model?.visionModel || "")}" placeholder="留空时使用对话模型" maxlength="160"></label>
+        <label>多模态模型（可选）<input name="visionModel" value="${h(model?.visionModel || "")}" placeholder="留空时使用对话模型" maxlength="160"></label>
         <label>API Key<input name="apiKey" type="password" autocomplete="new-password" maxlength="1024"
           placeholder="${model ? "留空保留当前服务商的密钥" : "首次配置请输入 API Key"}"></label>
       </fieldset>
