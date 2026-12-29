@@ -3,8 +3,9 @@ package edu.academic.workspace.agent;
 import com.fasterxml.jackson.databind.JsonNode;
 import edu.academic.workspace.agent.AgentWorkspaces.Workspace;
 import edu.academic.workspace.common.ApiException;
+import edu.academic.workspace.course.Courses;
 import edu.academic.workspace.identity.Accounts;
-import edu.academic.workspace.knowledge.CourseMaterials;
+import edu.academic.workspace.knowledge.KnowledgeAnswers;
 import edu.academic.workspace.schedule.Agenda;
 import edu.academic.workspace.schedule.NoticeExtraction;
 import java.nio.charset.StandardCharsets;
@@ -45,6 +46,7 @@ class AcademicTools {
         "(?:[0-9零〇一二三四五六七八九十两]{1,2}\\s*[点时時]|[0-9]{1,2}[:：][0-9]{2})");
     private static final Pattern DATE_EVIDENCE = Pattern.compile(
         "(?:今天|明天|后天|本周|这周|下周|周[一二三四五六日天]|星期[一二三四五六日天]|[0-9]+[月日号/-])");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private static final Set<String> FORMATS = Set.of("", "pdf", "docx", "txt", "md", "markdown", "csv");
     private static final DateTimeFormatter LOCAL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
@@ -56,18 +58,20 @@ class AcademicTools {
 
     private final DeadlineTool deadlines;
     private final WorkspaceFiles files;
-    private final CourseMaterials courseMaterials;
+    private final Courses courses;
+    private final KnowledgeAnswers knowledge;
     private final Agenda agenda;
     private final Accounts accounts;
     private final WeixinReminders reminders;
     private final AgentNotices notices;
     private final NoticeExtraction extraction;
 
-    AcademicTools(DeadlineTool deadlines, WorkspaceFiles files, CourseMaterials courseMaterials, Agenda agenda,
+    AcademicTools(DeadlineTool deadlines, WorkspaceFiles files, Courses courses, KnowledgeAnswers knowledge, Agenda agenda,
                   Accounts accounts, WeixinReminders reminders, AgentNotices notices, NoticeExtraction extraction) {
         this.deadlines = deadlines;
         this.files = files;
-        this.courseMaterials = courseMaterials;
+        this.courses = courses;
+        this.knowledge = knowledge;
         this.agenda = agenda;
         this.accounts = accounts;
         this.reminders = reminders;
@@ -82,9 +86,8 @@ class AcademicTools {
             definition(READ_FILE, "读取工作区文件的文字。无文件 ID 或文件名时，按格式筛选并读取最新文件。",
                 Map.of("id", string("文件 ID"), "name", string("准确文件名"), "format", string("扩展名，如 pdf，不带点"),
                     "source", Map.of("type", "string", "enum", List.of("WEIXIN", "WEB"))), List.of()),
-            definition(SEARCH_COURSE, "按课程名和核心关键词查课程资料，返回文件名、PDF 页码或章节。",
-                Map.of("course", string("课程名"), "keywords", Map.of("type", "array", "items", string("要检索的关键词"),
-                    "minItems", 1, "maxItems", 5)), List.of("course", "keywords")),
+            definition(SEARCH_COURSE, "在学业账号的课程知识库中回答当前问题，结果包含资料引用。",
+                Map.of("course", string("课程名或可唯一匹配的简称")), List.of("course")),
             definition(REMIND, "应用户明确要求，为已查到的具体日程创建微信提醒。",
                 Map.of("id", Map.of("type", "integer", "description", "list_deadlines 返回的日程 id"),
                     "minutes_before", Map.of("type", "integer", "minimum", 0, "maximum", 525600,
@@ -150,7 +153,7 @@ class AcademicTools {
                 yield new Output(files.list(userId, 10));
             }
             case READ_FILE -> read(userId, args);
-            case SEARCH_COURSE -> search(userId, args);
+            case SEARCH_COURSE -> search(workspace, question, args);
             case REMIND -> remind(workspace, event, question, args, referencedIds);
             case EXTRACT -> extract(workspace, event, question, args);
             case AMEND -> amend(workspace, question, args);
@@ -174,17 +177,45 @@ class AcademicTools {
         return new Output(Map.of("name", file.entry().name(), "excerpt", excerpt, "truncated", excerpt.endsWith("\n…")));
     }
 
-    private Output search(long userId, JsonNode args) {
-        allow(args, "course", "keywords");
-        String course = required(args, "course", 100);
-        var terms = args.path("keywords");
-        if (!terms.isArray() || terms.isEmpty() || terms.size() > 5) throw invalid();
-        var keywords = new ArrayList<String>();
-        for (var term : terms) {
-            if (!term.isTextual() || term.asText().isBlank() || term.asText().length() > 80) throw invalid();
-            keywords.add(term.asText().strip());
+    private Output search(Workspace workspace, String question, JsonNode args) {
+        allow(args, "course");
+        String name = normalized(required(args, "course", 100));
+        var owned = courses.list(workspace.userId());
+        var matched = owned.stream().filter(course -> normalized(course.name()).equals(name)).toList();
+        if (matched.isEmpty()) {
+            matched = owned.stream().filter(course -> normalized(course.name()).contains(name)).toList();
         }
-        return new Output(courseMaterials.search(userId, course, keywords));
+        if (matched.size() != 1) {
+            var choices = (matched.isEmpty() ? owned : matched).stream().limit(6).map(Courses.Course::name).toList();
+            String reply = choices.isEmpty() ? "你的工作台还没有课程。请先在网页创建课程并建立资料索引。"
+                : "请告诉我你指的是哪门课。可选课程：" + String.join("、", choices);
+            return new Output(choices, List.of(), reply);
+        }
+        try {
+            var answer = knowledge.ask(workspace.userId(), matched.getFirst().id(), question, workspace.modelConsent());
+            return new Output(answer, List.of(), displayKnowledgeAnswer(answer));
+        } catch (ApiException ex) {
+            return new Output(Map.of("error", ex.getMessage()), List.of(), ex.getMessage());
+        }
+    }
+
+    private static String normalized(String name) {
+        return WHITESPACE.matcher(name.toLowerCase(Locale.ROOT)).replaceAll("");
+    }
+
+    private static String displayKnowledgeAnswer(KnowledgeAnswers.Answer answer) {
+        if (answer.citations().isEmpty()) return answer.answer();
+        var sources = new StringBuilder("\n\n来源");
+        for (var reference : answer.citations()) {
+            String document = AcademicAgent.limit(reference.documentName(), 100);
+            sources.append("\n[").append(reference.number()).append("] ").append(document);
+            if (reference.page() != null) {
+                sources.append(" · 第").append(reference.page()).append("页");
+            } else if (reference.section() != null) {
+                sources.append(" · ").append(AcademicAgent.limit(reference.section(), 45));
+            }
+        }
+        return AcademicAgent.limit(answer.answer(), AcademicAgent.MAX_REPLY_LENGTH - sources.length()) + sources;
     }
 
     private Output remind(Workspace workspace, UUID event, String question, JsonNode args, Set<Long> referencedIds) {

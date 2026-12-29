@@ -32,6 +32,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -65,6 +66,10 @@ class AcademicFlowsTest {
     private static final String EMBEDDING_MODEL = "@cf/baai/bge-m3";
     private static final HttpServer MODEL = startModel();
     private static final String PASSWORD = "test-only-password";
+    private static final String SHARED_COURSE_QUESTION = "数据库系统课件里，UNDO 是什么？";
+    private static final String NO_COURSE_EVIDENCE = "数据库系统课件里有没有海洋地理？";
+    private static final String COURSE_PROVIDER_ERROR = "数据库系统课件向量服务限流测试";
+    private static final ConcurrentLinkedQueue<String> SHARED_COURSE_EVIDENCE = new ConcurrentLinkedQueue<>();
 
     @Autowired MockMvc mvc;
     @Autowired AcademicAgent agent;
@@ -420,17 +425,59 @@ class AcademicFlowsTest {
             .contains("我发的.pdf", "UNDO rolls back").doesNotContain("其他人的.pdf", "网页的.pdf");
         assertThat(talk(otherConnection, UUID.randomUUID(), "总结一下我刚发的 PDF"))
             .contains("其他人的.pdf").doesNotContain("我发的.pdf");
+    }
 
+    @Test
+    void weixinAndWebUseTheSameCourseEvidenceAndRespectAccountIsolation() throws Exception {
+        var owner = register("shared_knowledge_owner");
+        var other = register("shared_knowledge_other");
+        var connection = bindWeixin(owner, "shared-knowledge-weixin-owner");
+        var otherConnection = bindWeixin(other, "shared-knowledge-weixin-other");
+        assertThat(talk(connection, UUID.randomUUID(), SHARED_COURSE_QUESTION)).contains("需要 AI 授权");
+        grantAgentConsent(owner);
+        grantAgentConsent(other);
         long ownedCourse = course(owner, "数据库系统");
         long otherCourse = course(other, "数据库系统");
-        for (var session : List.of(owner, other)) {
-            boolean own = session == owner;
-            var file = new MockMultipartFile("file", own ? "课程甲.pdf" : "课程乙.pdf", "application/pdf", pdf());
-            mvc.perform(multipart("/api/courses/" + (own ? ownedCourse : otherCourse) + "/knowledge/documents")
-                .file(file).session(session).with(csrf())).andExpect(status().isCreated());
-        }
-        assertThat(talk(connection, UUID.randomUUID(), "数据库系统课件里，UNDO 是什么？"))
-            .contains("课程甲.pdf", "第1页").doesNotContain("课程乙.pdf");
+        String base = "/api/courses/" + ownedCourse + "/knowledge";
+        String otherBase = "/api/courses/" + otherCourse + "/knowledge";
+        var pdf = new MockMultipartFile("file", "课程甲.pdf", "application/pdf", pdf());
+        var otherNote = new MockMultipartFile("file", "课程乙.md", "text/markdown",
+            "# Peer notes\nUNDO example marked for this account only.".getBytes(StandardCharsets.UTF_8));
+        long ownerDocument = id(mvc.perform(multipart(base + "/documents").file(pdf).session(owner).with(csrf()))
+            .andExpect(status().isCreated()).andReturn());
+        long otherDocument = id(mvc.perform(multipart(otherBase + "/documents").file(otherNote).session(other).with(csrf()))
+            .andExpect(status().isCreated()).andReturn());
+
+        var noIndex = tree(ask(owner, base, SHARED_COURSE_QUESTION).andExpect(jsonPath("$.sufficient").value(false)).andReturn());
+        assertThat(talk(connection, UUID.randomUUID(), SHARED_COURSE_QUESTION)).isEqualTo(noIndex.path("answer").asText());
+        index(owner, base + "/documents/" + ownerDocument, "READY");
+        index(other, otherBase + "/documents/" + otherDocument, "READY");
+
+        var web = tree(ask(owner, base, SHARED_COURSE_QUESTION).andExpect(jsonPath("$.sufficient").value(true)).andReturn());
+        var citation = web.path("citations").get(0);
+        assertThat(citation.path("documentId").asLong()).isEqualTo(ownerDocument);
+        assertThat(citation.path("text").asText()).contains("UNDO rolls back");
+        assertThat(talk(connection, UUID.randomUUID(), SHARED_COURSE_QUESTION))
+            .contains(web.path("answer").asText(), "[1] 课程甲.pdf · 第1页").doesNotContain("课程乙.md", "Peer notes");
+        assertThat(SHARED_COURSE_EVIDENCE).hasSize(2);
+        var requests = SHARED_COURSE_EVIDENCE.iterator();
+        assertThat(requests.next()).isEqualTo(requests.next());
+
+        assertThat(talk(otherConnection, UUID.randomUUID(), SHARED_COURSE_QUESTION))
+            .contains("[1] 课程乙.md · Peer notes").doesNotContain("课程甲.pdf");
+        mvc.perform(post(base + "/ask").session(other).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("question", SHARED_COURSE_QUESTION, "consent", true))))
+            .andExpect(status().isNotFound());
+        assertThat(agent.onText(connection.userId(), connection.id(), otherConnection.sender(), UUID.randomUUID(),
+            SHARED_COURSE_QUESTION)).isNull();
+
+        var insufficient = tree(ask(owner, base, NO_COURSE_EVIDENCE)
+            .andExpect(jsonPath("$.sufficient").value(false)).andExpect(jsonPath("$.citations.length()").value(0)).andReturn());
+        assertThat(talk(connection, UUID.randomUUID(), NO_COURSE_EVIDENCE)).isEqualTo(insufficient.path("answer").asText());
+        var failed = tree(mvc.perform(post(base + "/ask").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("question", COURSE_PROVIDER_ERROR, "consent", true))))
+            .andExpect(status().isBadGateway()).andReturn());
+        assertThat(talk(connection, UUID.randomUUID(), COURSE_PROVIDER_ERROR)).isEqualTo(failed.path("message").asText());
     }
 
     @Test
@@ -634,6 +681,12 @@ class AcademicFlowsTest {
         }
         JsonNode request = JSON.readTree(exchange.getRequestBody());
         JsonNode input = request.path("input");
+        if (COURSE_PROVIDER_ERROR.equals(input.path(0).asText())) {
+            try (exchange) {
+                exchange.sendResponseHeaders(429, -1);
+            }
+            return;
+        }
         if (!"POST".equals(exchange.getRequestMethod()) || !EMBEDDING_MODEL.equals(request.path("model").asText())
             || !input.isArray() || input.isEmpty() || input.size() > 10) {
             try (exchange) {
@@ -693,6 +746,10 @@ class AcademicFlowsTest {
         JsonNode message = request.path("messages").path(1).path("content");
         String response;
         if (message.asText().contains("\"sources\"")) {
+            JsonNode knowledgeRequest = JSON.readTree(message.asText());
+            if (SHARED_COURSE_QUESTION.equals(knowledgeRequest.path("question").asText())) {
+                SHARED_COURSE_EVIDENCE.add(message.asText());
+            }
             String auth = exchange.getRequestHeaders().getFirst("Authorization");
             boolean personal = "/personal-v1/chat/completions".equals(exchange.getRequestURI().getPath())
                 && "Bearer personal-test-key".equals(auth) && "personal-chat".equals(request.path("model").asText());
@@ -772,14 +829,8 @@ class AcademicFlowsTest {
                         + toolResult.path("error").asText(""));
                 }
             }
-            case "数据库系统课件里，UNDO 是什么？" -> {
-                if (toolResult.isMissingNode()) {
-                    callTool(exchange, "search_course_materials", Map.of("course", "数据库系统", "keywords", List.of("UNDO")));
-                } else {
-                    var excerpt = toolResult.path("excerpts").path(0);
-                    answer(exchange, excerpt.path("document").asText() + " 第" + excerpt.path("page").asInt() + "页");
-                }
-            }
+            case SHARED_COURSE_QUESTION, NO_COURSE_EVIDENCE, COURSE_PROVIDER_ERROR ->
+                callTool(exchange, "search_course_materials", Map.of("course", "数据库系统"));
             case "帮我加一下" -> callTool(exchange, "extract_notice_draft", Map.of());
             case "截止时间是2030年1月2日20:00" -> callTool(exchange, "amend_notice_draft",
                 Map.of("time", "2030-01-02T20:00", "time_evidence", "2030年1月2日20:00"));

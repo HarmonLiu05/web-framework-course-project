@@ -21,6 +21,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class AcademicAgent {
+    static final int MAX_REPLY_LENGTH = 1750;
     private static final Pattern DDL = Pattern.compile(
         "^(?:(今天|今日|明天|本周|这周|下周|最近|未来七天|未来7天|已逾期|逾期)\\s*(?:的)?\\s*)?(?:ddl|待办|截止事项|考试日程)$",
         Pattern.CASE_INSENSITIVE);
@@ -79,7 +80,7 @@ public class AcademicAgent {
         }
         Result result = resolve(workspace, eventId, text, fileSender);
         return workspaces.record(workspace, eventId, text,
-            new Result(limit(result.answer(), 1750), result.tool(), result.note(), result.openThread(), result.toolContext()));
+            new Result(limit(result.answer(), MAX_REPLY_LENGTH), result.tool(), result.note(), result.openThread(), result.toolContext()));
     }
 
     public boolean receiveImage(long userId, UUID connection, String sender, UUID imageId, byte[] bytes) {
@@ -197,7 +198,7 @@ public class AcademicAgent {
             用户说「总结刚发的 PDF」时使用 read_workspace_file，传 format=pdf、source=WEIXIN；没指定来源时可读取任何来源。
             用户明确要求发回原件时，使用 send_workspace_file；刚发的文件指定 source=WEIXIN。找不到或有歧义时询问用户，只有工具成功才能说已发送。
             回答只基于实际读到的文件节选，并在只读到开头时说明。只列文件时用 list_workspace_files。
-            问指定课程资料时调用 search_course_materials，给出准确文档名和 PDF 页码（无页码时用章节或文件名）。没找到依据则说明。
+            问课程资料内容时调用 search_course_materials。传课程名或可唯一匹配的简称，工具会直接返回基于资料的答案和引用。
             当前有最近的截图：%s。用户说「帮我加一下」或类似请求时，用 extract_notice_draft 提取草稿；没截图时请用户重发。
             当前有待确认草稿：%s。用户给出完整日期和时刻或明确补充标题时，用 amend_notice_draft；缺时间要追问。
             日程草稿必须由用户明确确认，提示回复「确认添加」。所有写入以工具返回为准，不能自己宣称已写入。
@@ -326,7 +327,7 @@ public class AcademicAgent {
         return text.isBlank() ? MODEL_FAILED : text;
     }
 
-    private static String limit(String input, int max) {
+    static String limit(String input, int max) {
         if (input.length() <= max) {
             return input;
         }

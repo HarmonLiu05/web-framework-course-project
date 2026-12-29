@@ -158,24 +158,6 @@ class Documents {
             }).optional().orElseThrow(() -> ApiException.notFound("未找到此文档。"));
     }
 
-    List<Fragment> indexedFragments(long userId, long courseId, Document document) {
-        return db.sql("""
-            SELECT ch.page_number, ch.section_name, ch.chunk_text
-            FROM document_chunk ch JOIN course_document d ON d.id = ch.document_id JOIN course c ON c.id = d.course_id
-            WHERE c.user_id = ? AND c.id = ? AND d.id = ? AND d.version = ? AND d.index_state = 'READY'
-            ORDER BY ch.id
-            """).params(userId, courseId, document.id(), document.version()).query((rs, row) ->
-                new Fragment(rs.getObject(1, Integer.class), rs.getString(2), rs.getString(3))).list();
-    }
-
-    Optional<IndexFile> searchFile(long userId, long courseId, Document document) {
-        return db.sql("""
-            SELECT d.file_format, d.file_bytes FROM course_document d JOIN course c ON c.id = d.course_id
-            WHERE c.user_id = ? AND c.id = ? AND d.id = ? AND d.version = ? AND d.size_bytes <= ?
-            """).params(userId, courseId, document.id(), document.version(), document.size())
-            .query(Documents::file).optional();
-    }
-
     Optional<Work> claim(long userId, long courseId, long id) {
         Document current = require(userId, courseId, id);
         int changed = db.sql("""
