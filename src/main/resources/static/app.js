@@ -577,34 +577,121 @@ function miniCalendar(year, month, today, selected, weekStart, weekEnd, byDay) {
   return `<div class="mini-calendar">${labels}${gap.repeat(first)}${cells.join("")}</div>`;
 }
 
-// Items are time points. Reserve enough space for each label when assigning columns.
+const MIN_EVENT_MINUTES = 34; // 短任务和短课程至少保留一个能放下两行文字的块。
+
+function clockLabel(minutes) {
+  const value = Math.max(0, Math.min(24 * 60, Math.round(minutes)));
+  return `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
+}
+
+function occurrenceEntries(occurrences) {
+  const parse = value => {
+    const [key, time] = value.split("T");
+    return { key, time, minute: Number(time.slice(0, 2)) * 60 + Number(time.slice(3)) };
+  };
+  return occurrences.flatMap(occurrence => {
+    const item = { ...occurrence, id: occurrence.ruleId, kind: "WEEKLY" };
+    const start = parse(localInput(occurrence.startsAt));
+    const end = parse(localInput(occurrence.endsAt));
+    if (end.key > start.key) {
+      const parts = [{ item, key: start.key, time: start.time, minute: start.minute, endMinute: 24 * 60 }];
+      if (end.minute > 0) parts.push({ item, key: end.key, time: "00:00", minute: 0, endMinute: end.minute, continued: true });
+      return parts;
+    }
+    return [{ item, key: start.key, time: start.time, minute: start.minute,
+      endMinute: Math.max(start.minute + 1, end.minute) }];
+  });
+}
+
+// 有明确起止时间的日程按真实区间占位；截止时间和考试仍是时间点，但保留可点击的最小高度。
 function weekEvents(entries, courses) {
-  const sorted = [...entries].sort((left, right) => left.minute - right.minute);
-  let columns = [];
+  const sorted = entries.map(entry => {
+    const start = entry.minute;
+    const end = Math.max(entry.endMinute ?? start + MIN_EVENT_MINUTES, start + 1);
+    return { ...entry, start, end, visualEnd: Math.max(end, start + MIN_EVENT_MINUTES) };
+  }).sort((left, right) => left.start - right.start || right.end - left.end
+    || left.item.title.localeCompare(right.item.title));
   const groups = [];
+  let columns = [];
   let groupEnd = -1;
   for (const entry of sorted) {
-    if (entry.minute >= groupEnd) {
+    if (!groups.length || entry.start >= groupEnd) {
       columns = [];
-      groups.push(columns);
+      groups.push([]);
+      groupEnd = entry.start;
     }
-    let index = columns.findIndex(column => column.at(-1).minute + 34 <= entry.minute);
-    if (index === -1) index = columns.push([]) - 1;
-    columns[index].push(entry);
-    groupEnd = entry.minute + 34;
+    let index = columns.findIndex(end => end <= entry.start);
+    if (index === -1) {
+      index = columns.length;
+      columns.push(0);
+    }
+    columns[index] = entry.visualEnd;
+    groups.at(-1).push({ entry, index });
+    groupEnd = Math.max(groupEnd, entry.visualEnd);
   }
-  return groups.flatMap(group => group.flatMap((column, index) => column.map(({ item, key, minute, time }) => {
+  return groups.flatMap(group => {
+    const columnCount = Math.max(...group.map(cell => cell.index)) + 1;
+    return group.map(({ entry, index }) => {
+      const { item, key, minute, time, end } = entry;
+      const repeating = item.kind === "WEEKLY";
+      const type = repeating ? "每周重复" : kinds[item.kind];
+      const course = courseName(courses, item.courseId);
+      const period = repeating ? `${time}–${clockLabel(end)}` : time;
+      const timing = repeating ? period : `${time} ${item.kind === "EXAM" ? "开始" : "截止"}`;
+      const label = `${timing} · ${type} · ${item.title} · ${course}${
+        item.completed ? " · 已完成" : item.overdue ? " · 逾期" : ""}`;
+      return `<button type="button" class="week-event ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}"
+        data-action="${repeating ? "open-weekly" : "open-item"}" data-id="${h(item.id)}"
+        ${repeating ? `data-start="${h(item.startsAt)}"` : ""} aria-label="${key} ${h(label)}" title="${h(label)}"
+        data-start-hour="${minute / 60}" data-hours="${(entry.visualEnd - minute) / 60}"
+        data-column="${index}" data-columns="${columnCount}">
+        <span class="week-event-time">${h(period)}</span><span class="week-event-title">${h(item.title)}</span></button>`;
+    });
+  }).join("");
+}
+
+// CSP 不允许内联 style 属性，位置变量在插入 DOM 后通过 CSSOM 设置。
+function positionWeekEvents(root) {
+  for (const event of root.querySelectorAll(".week-event")) {
+    event.style.setProperty("--start-hour", event.dataset.startHour);
+    event.style.setProperty("--hours", event.dataset.hours);
+    event.style.setProperty("--column", event.dataset.column);
+    event.style.setProperty("--columns", event.dataset.columns);
+  }
+}
+
+function dayAgenda(days, today, selected, byDay, courses) {
+  const format = key => `${Number(key.slice(5, 7))} 月 ${Number(key.slice(8, 10))} 日`;
+  const strip = days.map((key, index) => {
+    const count = byDay.get(key)?.length ?? 0;
+    return `<button type="button" class="day-chip" data-action="select-day" data-day="${key}"
+      aria-pressed="${key === selected}" aria-label="${format(key)} 周${weekdays[index]}，${count} 项"${
+        key === today ? ' aria-current="date"' : ""}>
+      <span>周${weekdays[index]}</span><strong>${Number(key.slice(8, 10))}</strong><small>${count ? `${count} 项` : "—"}</small></button>`;
+  }).join("");
+  const entries = [...(byDay.get(selected) ?? [])].sort((left, right) => left.minute - right.minute);
+  const items = entries.map(({ item, minute, time, endMinute }) => {
     const repeating = item.kind === "WEEKLY";
     const type = repeating ? "每周重复" : kinds[item.kind];
     const course = courseName(courses, item.courseId);
-    const label = `${time} ${repeating || item.kind === "EXAM" ? "开始" : "截止"} · ${type} · ${item.title} · ${course}${
-      item.completed ? " · 已完成" : item.overdue ? " · 逾期" : ""}`;
-    return `<button type="button" class="week-event ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}"
-      data-action="${repeating ? "open-weekly" : "open-item"}" data-id="${h(item.id)}"
-      ${repeating ? `data-start="${h(item.startsAt)}"` : ""} aria-label="${key} ${h(label)}" title="${h(label)}"
-      style="--start-hour:${minute / 60};--column:${index};--columns:${group.length}">
-      <span class="week-event-time">${time}</span><span class="week-event-title">${h(item.title)}</span></button>`;
-  }))).join("");
+    const period = repeating ? `${time}–${clockLabel(endMinute)}` : time;
+    const status = item.completed ? " · 已完成" : item.overdue ? " · 逾期" : "";
+    return `<button type="button" class="day-item ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}"
+      data-action="${repeating ? "open-weekly" : "open-item"}" data-id="${h(item.id)}"${
+        repeating ? ` data-start="${h(item.startsAt)}"` : ""}
+      aria-label="${h(`${period} ${item.title}，${type}，${course}${status}`)}">
+      <span class="day-item-time">${h(period)}</span>
+      <span class="day-item-body"><strong class="day-item-title">${h(item.title)}</strong>
+        <span class="day-item-meta">${h(type)} · ${h(course)}${h(status)}</span></span></button>`;
+  }).join("");
+  const selectedIndex = days.indexOf(selected);
+  return `<div class="day-agenda-mobile">
+    <div class="day-strip" aria-label="本周日期">${strip}</div>
+    <div class="day-agenda">
+      <div class="day-agenda-head"><h3>${format(selected)}${selected === today ? " · 今天" : ` · 周${weekdays[selectedIndex]}`}</h3>
+        <span>${entries.length ? `${entries.length} 项安排` : "无安排"}</span></div>
+      <div class="day-agenda-list">${items || `<p class="empty">${selected === today ? "今天" : "这天"}没有日程，可切换其他日期查看。</p>`}</div>
+    </div></div>`;
 }
 
 function weekCalendar(days, today, selected, byDay, courses) {
@@ -631,7 +718,7 @@ function weekCalendar(days, today, selected, byDay, courses) {
         <div class="week-head"><div class="week-corner"></div>${headings}</div>
         <div class="week-body"><div class="week-hours" aria-hidden="true">${hours}</div>${tracks}</div>
       </div>
-    </div>
+    </div>${dayAgenda(days, today, selected, byDay, courses)}
   </section>`;
 }
 
@@ -707,7 +794,8 @@ async function schedulePage(epoch) {
       const lastOfMonth = dayKey(new Date(Date.UTC(date.getUTCFullYear(), month + 1, 0)));
       const from = firstOfMonth < weekStart ? firstOfMonth : weekStart;
       const through = lastOfMonth > days.at(-1) ? lastOfMonth : days.at(-1);
-      const query = `from=${from}&through=${through}`;
+      // 多取前一天，跨零点的课程才能在次日继续显示剩余时段。
+      const query = `from=${shiftDay(from, -1)}&through=${through}`;
       if (range !== query) {
         const found = await api(`/api/schedule/weekly/occurrences?${query}`);
         if (epoch !== state.epoch || version !== updateVersion) return;
@@ -716,8 +804,7 @@ async function schedulePage(epoch) {
       }
     }
     const byDay = new Map();
-    const repeated = occurrences.map(occurrence => timeEntry(
-      { ...occurrence, id: occurrence.ruleId, kind: "WEEKLY" }, occurrence.startsAt));
+    const repeated = occurrenceEntries(occurrences);
     for (const entry of [...timed, ...repeated]) {
       if (!matches(entry.item)) continue;
       if (!byDay.has(entry.key)) byDay.set(entry.key, []);
@@ -734,21 +821,29 @@ async function schedulePage(epoch) {
     const previousLeft = previous?.scrollLeft;
     const unscheduled = items.filter(item => !calendarTime(item) && matches(item));
     const pendingOpen = $(".schedule-pending")?.open;
-    $("#schedule-week").innerHTML = weekCalendar(days, today, selected, byDay, courses) + (unscheduled.length
+    const schedule = $("#schedule-week");
+    schedule.innerHTML = weekCalendar(days, today, selected, byDay, courses) + (unscheduled.length
       ? `<details class="panel schedule-pending"${pendingOpen ? " open" : ""}><summary>时间待补 · ${unscheduled.length} 项</summary>
         ${unscheduled.map(item => agendaRow(item, courses)).join("")}</details>` : "");
+    positionWeekEvents(schedule);
     const scroll = $(".week-scroll");
     if (sameWeek) {
       scroll.scrollTop = previousTop;
       scroll.scrollLeft = previousLeft;
     } else {
-      const firstMinute = days.flatMap(key => byDay.get(key) ?? [])
+      // 跨零点课程在次日的第一段只是上一段的延续，不应把周视图自动滚动到午夜。
+      const visible = days.flatMap(key => byDay.get(key) ?? []);
+      const starting = visible.filter(entry => !entry.continued);
+      const firstMinute = (starting.length ? starting : visible)
         .reduce((earliest, entry) => Math.min(earliest, entry.minute), Infinity);
       const firstHour = Number.isFinite(firstMinute) ? Math.max(0, Math.floor(firstMinute / 60) - 1) : 8;
       scroll.scrollTop = firstHour * $(".week-hours span").offsetHeight;
     }
     if (focusTarget) {
-      const selector = focusTarget === "select-day" ? `[data-day="${selected}"]` : `[data-action="${focusTarget}"]`;
+      const mobileDay = focusTarget === "select-day" && window.matchMedia("(max-width: 1280px)").matches;
+      const selector = focusTarget === "select-day"
+        ? `${mobileDay ? ".day-chip" : ".mini-day"}[data-day="${selected}"]`
+        : `[data-action="${focusTarget}"]`;
       $(selector)?.focus({ preventScroll: true });
     }
     if (!sameWeek || focusTarget === "select-day" || focusTarget === "today") {
