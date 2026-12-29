@@ -20,7 +20,6 @@ import org.springframework.stereotype.Service;
 @Service
 class DocumentIndexing {
     private static final Logger LOG = LoggerFactory.getLogger(DocumentIndexing.class);
-    private static final int BATCH_SIZE = 24;
     private final Documents documents;
     private final DocumentParsing parsing;
     private final AiGateway ai;
@@ -69,12 +68,13 @@ class DocumentIndexing {
                 fragments = parsing.parse(file.format(), file.path());
             }
             var chunks = new ArrayList<Documents.Embedded>(fragments.size());
+            int batchSize = ai.embeddingBatchSize();
             int dimension = -1;
-            for (int start = 0; start < fragments.size(); start += BATCH_SIZE) {
+            for (int start = 0; start < fragments.size(); start += batchSize) {
                 if (!documents.isIndexing(work)) {
                     return;
                 }
-                var batch = fragments.subList(start, Math.min(start + BATCH_SIZE, fragments.size()));
+                var batch = fragments.subList(start, Math.min(start + batchSize, fragments.size()));
                 var vectors = ai.embed(userId, batch.stream().map(DocumentParsing.Fragment::text).toList());
                 for (int i = 0; i < batch.size(); i++) {
                     float[] vector = vectors.get(i);

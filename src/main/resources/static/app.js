@@ -7,7 +7,7 @@ const state = {
 };
 const kinds = { ASSIGNMENT: "作业", LAB: "实验", EXAM: "考试", OTHER: "其他" };
 const chapterStates = { NOT_STARTED: "未学习", IN_PROGRESS: "学习中", COMPLETED: "已完成" };
-const indexStates = { UPLOADED: "待索引", INDEXING: "索引中", READY: "可检索", FAILED: "索引失败" };
+const indexStates = { UPLOADED: "待索引", INDEXING: "索引中", READY: "可检索", STALE: "待重新索引", FAILED: "索引失败" };
 const routes = new Set(["home", "schedule", "courses", "knowledge", "agent", "admin"]);
 const adminView = { page: 0, userId: "" };
 const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
@@ -891,7 +891,7 @@ function chapterEditor(base, chapter, order) {
 
 function documentRow(document, base) {
   const style = document.state === "READY" ? "good" : document.state === "FAILED" ? "late" : "";
-  const indexLabel = { UPLOADED: "建立索引", READY: "重新索引", FAILED: "重试索引" }[document.state];
+  const indexLabel = { UPLOADED: "建立索引", READY: "重新索引", STALE: "重新索引", FAILED: "重试索引" }[document.state];
   const fileSize = Math.max(1, Math.ceil(document.size / 1024));
   return `<div class="row">
     <div class="row-body">

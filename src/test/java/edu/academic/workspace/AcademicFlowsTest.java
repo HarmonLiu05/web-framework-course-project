@@ -61,6 +61,8 @@ import org.springframework.test.web.servlet.MvcResult;
 @AutoConfigureMockMvc
 class AcademicFlowsTest {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String EMBEDDING_PATH = "/client/v4/accounts/test-account/ai/v1";
+    private static final String EMBEDDING_MODEL = "@cf/baai/bge-m3";
     private static final HttpServer MODEL = startModel();
     private static final String PASSWORD = "test-only-password";
 
@@ -79,8 +81,9 @@ class AcademicFlowsTest {
         registry.add("academic.ai.base-url", () -> "http://127.0.0.1:" + MODEL.getAddress().getPort() + "/v1");
         registry.add("academic.ai.api-key", () -> "test-key");
         registry.add("academic.ai.agent-api-key", () -> "test-agent-key");
-        registry.add("academic.ai.embedding-base-url", () -> "http://127.0.0.1:" + MODEL.getAddress().getPort() + "/vector-v1");
+        registry.add("academic.ai.embedding-base-url", () -> embeddingUrl() + "/");
         registry.add("academic.ai.embedding-api-key", () -> "test-embedding-key");
+        registry.add("academic.ai.embedding-model", () -> EMBEDDING_MODEL);
         registry.add("academic.ai.vision-model", () -> "test-vision");
         registry.add("academic.admin.username", () -> "admin_owner");
         registry.add("academic.admin.ai-rates", () -> "{\"127.0.0.1/gpt-4o-mini\":{\"currency\":\"USD\",\"input\":2,\"output\":4,\"cachedInput\":1}}");
@@ -241,6 +244,41 @@ class AcademicFlowsTest {
         MockMultipartFile blank = new MockMultipartFile("file", "blank.txt", "text/plain", "  ".getBytes());
         long failed = id(mvc.perform(multipart(base + "/documents").file(blank).session(owner).with(csrf())).andReturn());
         index(owner, base + "/documents/" + failed, "FAILED");
+    }
+
+    @Test
+    void cloudflareBatchesAndRebuildsStaleIndexes() throws Exception {
+        var owner = register("cloudflare_owner");
+        String base = "/api/courses/" + course(owner, "Cloudflare retrieval") + "/knowledge";
+        var markdown = new StringBuilder();
+        for (int i = 1; i <= 11; i++) {
+            markdown.append("## 海洋地理 ").append(i).append("\n无关片段\n");
+        }
+        markdown.append("## Recovery\nUNDO rolls back uncommitted transactions.\n");
+        var file = new MockMultipartFile("file", "cloudflare.md", "text/markdown",
+            markdown.toString().getBytes(StandardCharsets.UTF_8));
+        long documentId = id(mvc.perform(multipart(base + "/documents").file(file).session(owner).with(csrf()))
+            .andExpect(status().isCreated()).andReturn());
+        String document = base + "/documents/" + documentId;
+        index(owner, document, "READY");
+        String profile = embeddingUrl() + "|" + EMBEDDING_MODEL;
+        assertThat(db.sql("SELECT embedding_profile FROM course_document WHERE id = ?")
+            .param(documentId).query(String.class).single()).isEqualTo(profile);
+        assertThat(db.sql("SELECT COUNT(*) FROM document_chunk WHERE document_id = ?")
+            .param(documentId).query(Integer.class).single()).isEqualTo(12);
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.citations.length()").value(1))
+            .andExpect(jsonPath("$.citations[0].section").value("Recovery"));
+
+        for (String oldProfile : List.of(embeddingUrl() + "|text-embedding-3-small",
+            "https://api.openai.com/v1|" + EMBEDDING_MODEL)) {
+            db.sql("UPDATE course_document SET embedding_profile = ? WHERE id = ?")
+                .params(oldProfile, documentId).update();
+            mvc.perform(get(base + "/documents").session(owner)).andExpect(jsonPath("$[0].state").value("STALE"));
+            mvc.perform(get(document).session(owner)).andExpect(jsonPath("$.state").value("STALE"));
+            ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.sufficient").value(false));
+        }
+        index(owner, document, "READY");
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.citations[0].section").value("Recovery"));
     }
 
     @Test
@@ -573,7 +611,7 @@ class AcademicFlowsTest {
     private static HttpServer startModel() {
         try {
             var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-            server.createContext("/vector-v1/embeddings", AcademicFlowsTest::embed);
+            server.createContext(EMBEDDING_PATH + "/embeddings", AcademicFlowsTest::embed);
             server.createContext("/v1/chat/completions", AcademicFlowsTest::chat);
             server.createContext("/personal-v1/chat/completions", AcademicFlowsTest::chat);
             server.start();
@@ -583,6 +621,10 @@ class AcademicFlowsTest {
         }
     }
 
+    private static String embeddingUrl() {
+        return "http://127.0.0.1:" + MODEL.getAddress().getPort() + EMBEDDING_PATH;
+    }
+
     private static void embed(HttpExchange exchange) throws IOException {
         if (!"Bearer test-embedding-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
             try (exchange) {
@@ -590,7 +632,15 @@ class AcademicFlowsTest {
             }
             return;
         }
-        JsonNode input = JSON.readTree(exchange.getRequestBody()).path("input");
+        JsonNode request = JSON.readTree(exchange.getRequestBody());
+        JsonNode input = request.path("input");
+        if (!"POST".equals(exchange.getRequestMethod()) || !EMBEDDING_MODEL.equals(request.path("model").asText())
+            || !input.isArray() || input.isEmpty() || input.size() > 10) {
+            try (exchange) {
+                exchange.sendResponseHeaders(400, -1);
+            }
+            return;
+        }
         var data = new ArrayList<>();
         for (int i = input.size() - 1; i >= 0; i--) {
             data.add(Map.of("index", i, "embedding", input.get(i).asText().contains("海洋地理")

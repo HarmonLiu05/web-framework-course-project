@@ -21,6 +21,8 @@ import org.springframework.web.client.RestClientResponseException;
 
 @Component
 public class AiGateway {
+    private static final String CLOUDFLARE_BGE_M3 = "@cf/baai/bge-m3";
+
     public record Availability(boolean available, String provider) {}
     public record AnswerAvailability(boolean available, String provider, String model) {}
 
@@ -91,6 +93,10 @@ public class AiGateway {
 
     public String embeddingProfile() {
         return embeddingBaseUrl() + "|" + settings.embeddingModel();
+    }
+
+    public int embeddingBatchSize() {
+        return CLOUDFLARE_BGE_M3.equals(settings.embeddingModel()) ? 10 : 24;
     }
 
     public double minimumSimilarity() {

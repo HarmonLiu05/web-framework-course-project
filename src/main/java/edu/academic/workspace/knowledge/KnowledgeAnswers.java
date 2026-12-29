@@ -44,7 +44,7 @@ class KnowledgeAnswers {
         }
         String profile = ai.embeddingProfile();
         if (!documents.ready(userId, courseId, profile)) {
-            return new Answer(false, "该课程没有可用索引。请先建立索引，或在更换向量模型后重新索引。", List.of());
+            return new Answer(false, "该课程没有可用索引。请为资料建立索引，或在更换向量服务后重新索引。", List.of());
         }
         float[] query = ai.embed(userId, List.of(question.strip())).getFirst();
         List<Documents.Hit> hits = documents.search(userId, courseId, profile, query, ai.minimumSimilarity(), 6);

@@ -2,6 +2,7 @@ package edu.academic.workspace.knowledge;
 
 import edu.academic.workspace.common.ApiException;
 import edu.academic.workspace.course.Courses;
+import edu.academic.workspace.infrastructure.ai.AiGateway;
 import edu.academic.workspace.knowledge.DocumentParsing.Format;
 import edu.academic.workspace.knowledge.DocumentParsing.Fragment;
 import java.io.IOException;
@@ -37,7 +38,7 @@ import org.springframework.web.multipart.MultipartFile;
 @Repository
 class Documents {
     static final long MAX_BYTES = 100L * 1024 * 1024;
-    enum State { UPLOADED, INDEXING, READY, FAILED }
+    enum State { UPLOADED, INDEXING, READY, STALE, FAILED }
     record Document(long id, String name, Format format, long size, int version, State state, String indexError) {}
     record FileContent(String name, Format format, byte[] bytes) {}
     record IndexFile(Format format, Path path) implements AutoCloseable {
@@ -56,18 +57,20 @@ class Documents {
     private final JdbcClient db;
     private final JdbcTemplate batches;
     private final Courses courses;
+    private final AiGateway ai;
 
-    Documents(JdbcClient db, JdbcTemplate batches, Courses courses) {
+    Documents(JdbcClient db, JdbcTemplate batches, Courses courses, AiGateway ai) {
         this.db = db;
         this.batches = batches;
         this.courses = courses;
+        this.ai = ai;
     }
 
     List<Document> list(long userId, long courseId) {
         courses.require(userId, courseId);
-        return db.sql("SELECT id, name, file_format, size_bytes, version, index_state, index_error " +
+        return db.sql("SELECT id, name, file_format, size_bytes, version, index_state, index_error, embedding_profile " +
             "FROM course_document WHERE course_id = ? ORDER BY id DESC")
-            .param(courseId).query(Documents::row).list();
+            .param(courseId).query(this::row).list();
     }
 
     Document upload(long userId, long courseId, MultipartFile file) {
@@ -83,7 +86,7 @@ class Documents {
                     upload.digest(), upload.size()).update(key, "id");
         } catch (DuplicateKeyException ex) {
             return db.sql("SELECT * FROM course_document WHERE course_id = ? AND name = ? AND digest = ?")
-                .params(courseId, upload.name(), upload.digest()).query(Documents::row).optional()
+                .params(courseId, upload.name(), upload.digest()).query(this::row).optional()
                 .orElseThrow(() -> ex);
         } catch (IOException ex) {
             throw ApiException.badRequest("无法读取文档，请重新上传。");
@@ -123,7 +126,7 @@ class Documents {
     Document require(long userId, long courseId, long id) {
         courses.require(userId, courseId);
         return db.sql("SELECT * FROM course_document WHERE id = ? AND course_id = ?")
-            .params(id, courseId).query(Documents::row).optional()
+            .params(id, courseId).query(this::row).optional()
             .orElseThrow(() -> ApiException.notFound("未找到此文档。"));
     }
 
@@ -312,10 +315,13 @@ class Documents {
         }
     }
 
-    private static Document row(ResultSet rs, int row) throws SQLException {
+    private Document row(ResultSet rs, int row) throws SQLException {
+        State state = State.valueOf(rs.getString("index_state"));
+        if (state == State.READY && !ai.embeddingProfile().equals(rs.getString("embedding_profile"))) {
+            state = State.STALE;
+        }
         return new Document(rs.getLong("id"), rs.getString("name"), Format.valueOf(rs.getString("file_format")),
-            rs.getLong("size_bytes"), rs.getInt("version"), State.valueOf(rs.getString("index_state")),
-            rs.getString("index_error"));
+            rs.getLong("size_bytes"), rs.getInt("version"), state, rs.getString("index_error"));
     }
 
     private static byte[] pack(float[] vector) {
