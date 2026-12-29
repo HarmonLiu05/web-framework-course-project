@@ -637,15 +637,17 @@ function weekEvents(entries, courses) {
       const type = repeating ? "每周重复" : kinds[item.kind];
       const course = courseName(courses, item.courseId);
       const period = repeating ? `${time}–${clockLabel(end)}` : time;
+      const compact = columnCount > 1;
+      const visiblePeriod = repeating && !compact ? period : time;
       const timing = repeating ? period : `${time} ${item.kind === "EXAM" ? "开始" : "截止"}`;
       const label = `${timing} · ${type} · ${item.title} · ${course}${
         item.completed ? " · 已完成" : item.overdue ? " · 逾期" : ""}`;
-      return `<button type="button" class="week-event ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}"
+      return `<button type="button" class="week-event ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}${compact ? " compact" : ""}"
         data-action="${repeating ? "open-weekly" : "open-item"}" data-id="${h(item.id)}"
         ${repeating ? `data-start="${h(item.startsAt)}"` : ""} aria-label="${key} ${h(label)}" title="${h(label)}"
         data-start-hour="${minute / 60}" data-hours="${(entry.visualEnd - minute) / 60}"
         data-column="${index}" data-columns="${columnCount}">
-        <span class="week-event-time">${h(period)}</span><span class="week-event-title">${h(item.title)}</span></button>`;
+        <span class="week-event-time">${h(visiblePeriod)}</span><span class="week-event-title">${h(item.title)}</span></button>`;
     });
   }).join("");
 }
@@ -701,12 +703,30 @@ function weekCalendar(days, today, selected, byDay, courses) {
   const year = start.slice(0, 4);
   const endYear = end.slice(0, 4);
   const headings = days.map((key, index) => `<div class="week-heading${key === selected ? " selected" : ""}"
-    ${key === today ? 'aria-current="date"' : ""}><span>周${weekdays[index]}</span><strong>${format(key)}</strong></div>`).join("");
+    ${key === today ? 'aria-current="date"' : ""}><span class="week-weekday">周${weekdays[index]}${
+      key === today ? '<em class="today-label">今天</em>' : ""}</span><strong>${format(key)}</strong></div>`).join("");
   const hours = Array.from({ length: 24 }, (_, hour) => `<span>${String(hour).padStart(2, "0")}:00</span>`).join("");
   const tracks = days.map(key => `<div class="week-track${key === today ? " today" : ""}">
     ${weekEvents(byDay.get(key) ?? [], courses)}</div>`).join("");
+  const visible = days.flatMap(key => byDay.get(key) ?? []);
+  const tasks = visible.filter(entry => entry.item.kind !== "EXAM" && entry.item.kind !== "WEEKLY");
+  const counts = {
+    classes: visible.filter(entry => entry.item.kind === "WEEKLY" && !entry.continued).length,
+    todos: tasks.filter(entry => !entry.item.completed).length,
+    exams: visible.filter(entry => entry.item.kind === "EXAM").length,
+    completed: tasks.filter(entry => entry.item.completed).length,
+    overdue: tasks.filter(entry => entry.item.overdue && !entry.item.completed).length
+  };
+  const facts = [];
+  if (counts.classes) facts.push(`<span><strong>${counts.classes}</strong> 节课程</span>`);
+  if (counts.todos) facts.push(`<span><strong>${counts.todos}</strong> 项待办</span>`);
+  if (counts.exams) facts.push(`<span><strong>${counts.exams}</strong> 场考试</span>`);
+  if (counts.completed) facts.push(`<span><strong>${counts.completed}</strong> 项已完成</span>`);
+  if (counts.overdue) facts.push(`<span class="brief-overdue"><strong>${counts.overdue}</strong> 项逾期</span>`);
+  const brief = facts.length ? facts.join('<span class="brief-sep" aria-hidden="true">·</span>') : "本周暂无安排";
   return `<section class="panel week-panel" aria-labelledby="week-range">
-    <div class="panel-head"><h2 id="week-range">${year} 年 ${format(start)} – ${endYear === year ? "" : `${endYear} 年 `}${format(end)}</h2>
+    <div class="panel-head"><div class="week-title"><h2 id="week-range">${year} 年 ${format(start)} – ${endYear === year ? "" : `${endYear} 年 `}${format(end)}</h2>
+      <p class="week-brief" aria-live="polite">${brief}</p></div>
       <div class="controls calendar-controls">
         <button type="button" data-action="prev-week" aria-label="上一周">‹</button>
         <button type="button" data-action="today">今天</button>
@@ -753,7 +773,7 @@ async function schedulePage(epoch) {
   if (epoch !== state.epoch) return;
   state.ai = ai;
   state.selectedDay ??= localInput(new Date()).slice(0, 10);
-  view.innerHTML = pageHead("学业日程", `显示时区 ${state.profile.zoneId}`,
+  view.innerHTML = pageHead("学业日程", `按周查看课程、截止事项与考试 · 时区 ${state.profile.zoneId}`,
     '<button data-action="manage-weekly">重复日程</button><button data-action="import">导入通知</button>' +
     '<button class="primary" data-action="add-item">新增事项</button>') +
     `<div id="agenda-content" class="schedule-layout">
@@ -763,6 +783,13 @@ async function schedulePage(epoch) {
           <label>类型<select id="kind-filter">${options([["", "全部类型"], ...Object.entries(kinds), ["WEEKLY", "每周重复"]], "")}</select></label>
           <label>课程<select id="course-filter">${options([["", "全部课程"], ["none", "未关联课程"],
             ...courses.map(course => [course.id, course.name])], "")}</select></label>
+        </div>
+        <div class="schedule-legend" aria-label="日程类型颜色图例">
+          <span class="legend-item"><i class="legend-dot weekly" aria-hidden="true"></i>每周课程</span>
+          <span class="legend-item"><i class="legend-dot assignment" aria-hidden="true"></i>作业</span>
+          <span class="legend-item"><i class="legend-dot lab" aria-hidden="true"></i>实验</span>
+          <span class="legend-item"><i class="legend-dot exam" aria-hidden="true"></i>考试</span>
+          <span class="legend-item"><i class="legend-dot other" aria-hidden="true"></i>其他</span>
         </div>
       </aside>
       <div id="schedule-week" class="section-stack"></div>
