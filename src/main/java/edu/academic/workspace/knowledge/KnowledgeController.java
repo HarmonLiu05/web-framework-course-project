@@ -3,6 +3,7 @@ package edu.academic.workspace.knowledge;
 import edu.academic.workspace.identity.AcademicUser;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
@@ -16,6 +17,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @RestController
 @RequestMapping("/api/courses/{courseId}/knowledge")
@@ -26,17 +28,22 @@ class KnowledgeController {
     record ChatMessage(@NotBlank(message = "请输入课程问题。")
                        @Size(max = 2000, message = "问题最多 2000 字。") String question,
                        UUID threadId, long lastTurn, boolean consent) {}
+    record LiveMessage(@NotBlank @Size(max = 2000) String question, @NotNull UUID requestId,
+                       UUID threadId, long lastTurn, boolean consent) {}
 
     private final Documents documents;
     private final DocumentIndexing indexing;
     private final KnowledgeAnswers answers;
     private final CourseChats chats;
+    private final CourseChatStreams streams;
 
-    KnowledgeController(Documents documents, DocumentIndexing indexing, KnowledgeAnswers answers, CourseChats chats) {
+    KnowledgeController(Documents documents, DocumentIndexing indexing, KnowledgeAnswers answers, CourseChats chats,
+                        CourseChatStreams streams) {
         this.documents = documents;
         this.indexing = indexing;
         this.answers = answers;
         this.chats = chats;
+        this.streams = streams;
     }
 
     @GetMapping("/documents")
@@ -108,5 +115,31 @@ class KnowledgeController {
     @PostMapping("/chat/new")
     CourseChats.Chat startChat(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId) {
         return chats.start(user.id(), courseId);
+    }
+
+    @GetMapping("/chat/threads")
+    List<CourseChats.ThreadSummary> threads(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId) {
+        return chats.threads(user.id(), courseId);
+    }
+
+    @PutMapping("/chat/threads/{threadId}")
+    CourseChats.Chat openChat(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId,
+                              @PathVariable UUID threadId) {
+        return chats.open(user.id(), courseId, threadId);
+    }
+
+    @PostMapping(value = "/chat/live", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    SseEmitter live(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId,
+                    @Valid @RequestBody LiveMessage message, HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-cache, no-transform");
+        response.setHeader("X-Accel-Buffering", "no");
+        return streams.start(user.id(), courseId, message.requestId(), message.threadId(), message.lastTurn(),
+            message.question(), message.consent());
+    }
+
+    @DeleteMapping("/chat/live/{requestId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void stopChat(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId, @PathVariable UUID requestId) {
+        streams.stop(user.id(), courseId, requestId);
     }
 }

@@ -24,7 +24,7 @@ class RequestError extends Error {
   }
 }
 
-async function api(path, { method = "GET", body } = {}) {
+async function api(path, { method = "GET", body, signal, stream = false } = {}) {
   const headers = {};
   if (method !== "GET") {
     if (!state.csrf) state.csrf = await api("/api/session/csrf");
@@ -34,12 +34,13 @@ async function api(path, { method = "GET", body } = {}) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(body);
   }
-  const response = await fetch(path, { method, headers, body, cache: "no-store" });
+  const response = await fetch(path, { method, headers, body, signal, cache: "no-store" });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     if (response.status === 403) state.csrf = null;
     throw new RequestError(response.status, data.message || "请求失败，请稍后重试。");
   }
+  if (stream) return response;
   const text = await response.text();
   return text ? JSON.parse(text) : undefined;
 }
@@ -914,7 +915,7 @@ function answerMarkup(answer, base) {
   return `<p class="answer-body">${h(answer.answer)}</p>${answer.sufficient ? `
     <div class="citations">
       <h3>引用资料</h3>
-      ${answer.citations.map(source => `<details open>
+      ${answer.citations.map(source => `<details>
         <summary>[${source.number}] ${h(source.documentName)}
           ${source.page ? " · 第 " + source.page + " 页" : ""}
           ${source.section ? " · " + h(source.section) : ""}</summary>
@@ -922,6 +923,32 @@ function answerMarkup(answer, base) {
         <a href="${base}/documents/${source.documentId}/download">下载资料当前版本</a>
       </details>`).join("")}
     </div>` : ""}`;
+}
+
+async function courseReplyStream(response, progress) {
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("连接已结束，请重试。");
+      buffer += value;
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop();
+      for (const event of events) {
+        const lines = event.split(/\r?\n/);
+        const type = lines.find(line => line.startsWith("event:"))?.slice(6).trim();
+        const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5).replace(/^ /, "")).join("\n");
+        if (type === "reply") return JSON.parse(data);
+        const message = data.startsWith('"') ? JSON.parse(data) : data;
+        if (type === "progress") progress(message);
+        if (type === "problem") throw new Error(message);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 async function knowledgePage(epoch) {
@@ -936,7 +963,9 @@ async function knowledgePage(epoch) {
     return;
   }
   const base = `/api/courses/${course.id}/knowledge`;
-  let [documents, conversation] = await Promise.all([api(base + "/documents"), api(base + "/chat")]);
+  let [documents, conversation, threads] = await Promise.all([
+    api(base + "/documents"), api(base + "/chat"), api(base + "/chat/threads")
+  ]);
   if (epoch !== state.epoch) return;
 
   view.innerHTML = pageHead("课程知识库", "",
@@ -944,12 +973,15 @@ async function knowledgePage(epoch) {
     `<div class="page-filters">
       <label>课程<select id="knowledge-course">${options(courses.map(entry => [entry.id, entry.name]), course.id)}</select></label>
     </div>
-    <div class="columns">
-      ${panel("课程资料", '<div id="document-list" aria-live="polite"></div>')}
-      <section class="panel ask-panel">
-        <div class="panel-head"><h2>资料答疑</h2><button type="button" id="new-course-chat">新对话</button></div>
+    <div class="knowledge-layout">
+      <aside class="knowledge-sidebar">
+        ${panel("课程对话", '<div id="course-chat-threads" class="course-chat-threads"></div>', '<button type="button" id="new-course-chat">新对话</button>')}
+        ${panel("课程资料", '<div id="document-list" aria-live="polite"></div>')}
+      </aside>
+      <section class="panel ask-panel course-chat-panel">
+        <div class="panel-head"><h2>课程助手</h2><span class="hint">${h(course.name)}</span></div>
         <div id="course-chat-messages" class="course-chat-messages" role="log" aria-label="课程对话"></div>
-        <form class="panel-body form-stack" id="ask-form">
+        <form class="panel-body form-stack course-chat-composer" id="ask-form">
           ${embedding.available ? "" : '<p class="notice">课程知识库的向量服务尚未配置，课件检索暂不可用。</p>'}
           ${answer.available ? `<p class="hint">答疑模型 ${h(answer.model)}</p>` :
             '<p class="notice">请在 <a href="#agent">微信 Agent</a> 配置对话模型。</p>'}
@@ -957,9 +989,12 @@ async function knowledgePage(epoch) {
             placeholder="例如，UNDO 和 REDO 有什么区别？"></textarea></label>
           ${canAsk ? `<label class="check"><input type="checkbox" name="consent" required>
             同意将消息、近期对话和相关片段发送至 ${h(answer.provider)}，查课件时将检索问题发送至 ${h(embedding.provider)}。</label>` : ""}
-          <div class="actions"><button class="primary" ${canAsk ? "" : "disabled"}>发送</button></div>
+          <div class="actions">
+            <button type="submit" class="primary" id="send-course-chat" ${canAsk ? "" : "disabled"}>发送</button>
+            <button type="button" id="stop-course-chat" hidden>停止生成</button>
+          </div>
+          <div id="course-chat-status" aria-live="polite"></div>
         </form>
-        <div id="course-chat-status" class="answer" aria-live="polite"></div>
       </section>
     </div>`;
   $("#knowledge-course").onchange = event => { state.knowledgeCourse = Number(event.target.value); render(); };
@@ -1016,22 +1051,47 @@ async function knowledgePage(epoch) {
     }
   };
   const form = $("#ask-form");
-  const submit = $("button", form);
+  const submit = $("#send-course-chat");
+  const stop = $("#stop-course-chat");
   const startChat = $("#new-course-chat");
   const output = $("#course-chat-status");
   const messages = $("#course-chat-messages");
+  const threadList = $("#course-chat-threads");
+  let pending = null;
+  let changingThread = false;
   const drawConversation = () => {
-    messages.innerHTML = conversation.turns.map(turn => `
+    let transcript = conversation.turns.map(turn => `
       <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(turn.question)}</p></article>
       <article class="course-chat-assistant"><strong>课程助手</strong>${answerMarkup(turn.reply, base)}</article>
-    `).join("") || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
+    `).join("");
+    if (pending) transcript += `
+      <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(pending.question)}</p></article>
+      <article class="course-chat-assistant"><strong>课程助手</strong><p id="course-chat-progress" class="hint" role="status">${h(pending.progress)}</p></article>`;
+    messages.innerHTML = transcript || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
     messages.scrollTop = messages.scrollHeight;
   };
-  startChat.onclick = async () => {
-    startChat.disabled = true;
-    submit.disabled = true;
+  const drawThreads = () => {
+    const busy = Boolean(pending) || changingThread;
+    threadList.innerHTML = threads.map(thread =>
+      `<button type="button" data-chat-thread="${h(thread.id)}" aria-current="${thread.id === conversation.threadId ? "true" : "false"}" ${busy ? "disabled" : ""}>${h(thread.title)}</button>`
+    ).join("") || empty("暂无对话记录。");
+  };
+  const updateComposer = () => {
+    submit.disabled = !canAsk || Boolean(pending) || changingThread;
+    submit.hidden = Boolean(pending);
+    stop.hidden = !pending;
+    stop.disabled = !pending?.ready || pending.stopping;
+    startChat.disabled = Boolean(pending) || changingThread;
+    drawThreads();
+  };
+  const selectChat = async thread => {
+    if (pending || changingThread) return;
+    changingThread = true;
+    updateComposer();
     try {
-      const next = await jsonWrite("POST", base + "/chat/new");
+      const next = thread
+        ? await jsonWrite("PUT", base + "/chat/threads/" + encodeURIComponent(thread))
+        : await jsonWrite("POST", base + "/chat/new");
       if (epoch !== state.epoch) return;
       conversation = next;
       form.elements.question.value = "";
@@ -1040,37 +1100,87 @@ async function knowledgePage(epoch) {
     } catch (failure) {
       if (epoch === state.epoch) notify(failure.message);
     } finally {
-      startChat.disabled = false;
-      submit.disabled = !canAsk;
+      changingThread = false;
+      if (epoch === state.epoch) updateComposer();
+    }
+  };
+  startChat.onclick = () => selectChat(null);
+  threadList.onclick = event => {
+    const thread = event.target.closest("[data-chat-thread]");
+    if (thread && thread.dataset.chatThread !== conversation.threadId) selectChat(thread.dataset.chatThread);
+  };
+  stop.onclick = async () => {
+    const request = pending;
+    if (!request || !request.ready || request.stopping) return;
+    request.stopping = true;
+    updateComposer();
+    try {
+      await jsonWrite("DELETE", base + "/chat/live/" + encodeURIComponent(request.id));
+      request.controller.abort();
+    } catch (failure) {
+      request.stopping = false;
+      notify(failure.message);
+      if (epoch === state.epoch) updateComposer();
+    }
+  };
+  form.elements.question.onkeydown = event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      if (!submit.disabled) form.requestSubmit(submit);
     }
   };
   form.onsubmit = async event => {
     event.preventDefault();
+    if (pending || changingThread || !canAsk) return;
     const data = new FormData(form);
     const question = data.get("question").trim();
     if (!question) return;
-    submit.disabled = true;
-    startChat.disabled = true;
-    output.innerHTML = '<p class="hint" role="status">课程助手正在回复…</p>';
+    const request = { id: crypto.randomUUID(), controller: new AbortController(), question,
+      lastTurn: conversation.turns.at(-1)?.id ?? 0, progress: "正在连接课程助手" };
+    pending = request;
+    form.elements.question.value = "";
+    output.replaceChildren();
+    drawConversation();
+    updateComposer();
     try {
-      const next = await jsonWrite("POST", base + "/chat", {
-        question, consent: data.has("consent"), threadId: conversation.threadId,
-        lastTurn: conversation.turns.at(-1)?.id ?? 0
+      const response = await api(base + "/chat/live", {
+        method: "POST", stream: true, signal: request.controller.signal,
+        body: { question, requestId: request.id, consent: data.has("consent"), threadId: conversation.threadId,
+          lastTurn: request.lastTurn }
+      });
+      request.ready = true;
+      if (epoch === state.epoch) updateComposer();
+      const next = await courseReplyStream(response, progress => {
+        request.progress = progress;
+        if (epoch === state.epoch) $("#course-chat-progress").textContent = progress;
       });
       if (epoch !== state.epoch) return;
       conversation = next;
-      if (form.elements.question.value.trim() === question) form.elements.question.value = "";
-      output.replaceChildren();
-      drawConversation();
+      threads = await api(base + "/chat/threads").catch(() => threads);
     } catch (failure) {
-      if (epoch === state.epoch) output.innerHTML = `<p class="error" role="alert">${h(failure.message)}</p>`;
+      if (epoch !== state.epoch) return;
+      if (failure.name === "AbortError" || failure.status === 409) {
+        conversation = await api(base + "/chat").catch(() => conversation);
+        threads = await api(base + "/chat/threads").catch(() => threads);
+      }
+      if (epoch !== state.epoch) return;
+      const latest = conversation.turns.at(-1);
+      if (failure.name === "AbortError" && latest?.question === question && latest.id > request.lastTurn) return;
+      if (!form.elements.question.value) form.elements.question.value = question;
+      output.innerHTML = failure.name === "AbortError"
+        ? '<p class="hint">已停止生成。</p>'
+        : `<p class="error" role="alert">${h(failure.message)}</p>`;
     } finally {
-      submit.disabled = !canAsk;
-      startChat.disabled = false;
+      pending = null;
+      if (epoch === state.epoch) {
+        drawConversation();
+        updateComposer();
+      }
     }
   };
   draw();
   drawConversation();
+  updateComposer();
   queuePoll();
 }
 

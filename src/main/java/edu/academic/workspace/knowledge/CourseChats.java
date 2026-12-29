@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -28,9 +29,18 @@ class CourseChats {
         tool(PREVIOUS, "用户问上一条资料回答的出处或页码时，列出当时的真实引用。", Map.of(), List.of()));
 
     record Turn(long id, String question, Answer reply) {}
+    record ThreadSummary(UUID id, String title) {}
     record Chat(UUID threadId, List<Turn> turns) {
         long lastId() {
             return turns.isEmpty() ? 0 : turns.getLast().id();
+        }
+    }
+
+    interface Observer {
+        default void status(String text) {}
+
+        default Chat persist(Supplier<Chat> operation) {
+            return operation.get();
         }
     }
 
@@ -65,14 +75,40 @@ class CourseChats {
         });
     }
 
+    List<ThreadSummary> threads(long userId, long courseId) {
+        courses.require(userId, courseId);
+        return db.sql("""
+            SELECT first_turn.thread_id, LEFT(first_turn.question, 60) FROM course_chat_turn first_turn
+            JOIN (SELECT MIN(id) AS first_id, MAX(id) AS latest_id FROM course_chat_turn
+                  WHERE course_id = ? GROUP BY thread_id) history ON history.first_id = first_turn.id
+            ORDER BY history.latest_id DESC LIMIT 30
+            """).param(courseId).query((rs, row) -> new ThreadSummary(rs.getObject(1, UUID.class), rs.getString(2))).list();
+    }
+
+    Chat open(long userId, long courseId, UUID thread) {
+        return transaction.execute(status -> {
+            lock(userId, courseId);
+            db.sql("SELECT id FROM course_chat_turn WHERE course_id = ? AND thread_id = ? LIMIT 1")
+                .params(courseId, thread).query(Long.class).optional()
+                .orElseThrow(() -> ApiException.notFound("未找到这段课程对话。"));
+            selectThread(courseId, thread);
+            return load(courseId, DISPLAY_LIMIT);
+        });
+    }
+
     Chat send(long userId, long courseId, UUID thread, long lastTurn, String question, boolean consent) {
+        return send(userId, courseId, thread, lastTurn, question, consent, new Observer() {});
+    }
+
+    Chat send(long userId, long courseId, UUID thread, long lastTurn, String question, boolean consent, Observer observer) {
         var course = courses.require(userId, courseId);
         if (!consent) throw ApiException.badRequest("请确认同意本次对话使用 AI 服务。");
         Chat snapshot = load(courseId, CONTEXT_LIMIT);
         if (!Objects.equals(snapshot.threadId(), thread) || snapshot.lastId() != lastTurn) throw changed();
         String message = question.strip();
-        Answer reply = respond(userId, course, snapshot, message);
-        return transaction.execute(status -> {
+        observer.status("正在分析问题");
+        Answer reply = respond(userId, course, snapshot, message, observer);
+        return observer.persist(() -> transaction.execute(status -> {
             lock(userId, courseId);
             Chat current = load(courseId, 1);
             if (!Objects.equals(current.threadId(), snapshot.threadId()) || current.lastId() != snapshot.lastId()) throw changed();
@@ -84,10 +120,10 @@ class CourseChats {
             db.sql("INSERT INTO course_chat_turn(course_id, thread_id, question, reply) VALUES (?, ?, ?, ?)")
                 .params(courseId, active, message, ai.asJson(reply)).update();
             return load(courseId, DISPLAY_LIMIT);
-        });
+        }));
     }
 
-    private Answer respond(long userId, Courses.Course course, Chat chat, String question) {
+    private Answer respond(long userId, Courses.Course course, Chat chat, String question, Observer observer) {
         var messages = new ArrayList<Object>();
         messages.add(Map.of("role", "system", "content", """
             你是当前课程的学习助手。正常回应问候和澄清问题。
@@ -111,7 +147,10 @@ class CourseChats {
         if (calls.isArray() && !calls.isEmpty()) {
             var function = calls.get(0).path("function");
             return switch (function.path("name").asText()) {
-                case SEARCH -> knowledge.ask(userId, course.id(), searchQuery(function.path("arguments").asText(), question), true);
+                case SEARCH -> {
+                    observer.status("正在检索课件并整理引用");
+                    yield knowledge.ask(userId, course.id(), searchQuery(function.path("arguments").asText(), question), true);
+                }
                 case PREVIOUS -> chat.turns().reversed().stream().filter(turn -> !turn.reply().citations().isEmpty()).findFirst()
                     .map(turn -> new Answer(true, "上一条资料回答引用了以下来源。", turn.reply().citations()))
                     .orElseGet(() -> new Answer(false, "这段对话还没有课件引用。", List.of()));

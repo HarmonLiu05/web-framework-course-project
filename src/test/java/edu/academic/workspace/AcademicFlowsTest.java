@@ -33,6 +33,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -70,6 +72,8 @@ class AcademicFlowsTest {
     private static final String NO_COURSE_EVIDENCE = "数据库系统课件里有没有海洋地理？";
     private static final String COURSE_PROVIDER_ERROR = "数据库系统课件向量服务限流测试";
     private static final ConcurrentLinkedQueue<String> SHARED_COURSE_EVIDENCE = new ConcurrentLinkedQueue<>();
+    private static final CountDownLatch LIVE_CHAT_STARTED = new CountDownLatch(1);
+    private static final CountDownLatch LIVE_CHAT_RESUME = new CountDownLatch(1);
 
     @Autowired MockMvc mvc;
     @Autowired AcademicAgent agent;
@@ -219,6 +223,38 @@ class AcademicFlowsTest {
         mvc.perform(post(chat).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
             .content(JSON.writeValueAsString(Map.of("question", "旧对话", "threadId", pages.path("threadId").asText(),
                 "lastTurn", pages.path("turns").get(3).path("id").asLong(), "consent", true)))).andExpect(status().isConflict());
+        String firstThread = pages.path("threadId").asText();
+        mvc.perform(get(chat + "/threads").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$[0].id").value(firstThread)).andExpect(jsonPath("$[0].title").value("你好"));
+        mvc.perform(put(chat + "/threads/" + firstThread).session(peer).with(csrf())).andExpect(status().isNotFound());
+        mvc.perform(put(chat + "/threads/" + firstThread).session(owner).with(csrf()))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.turns.length()").value(4));
+    }
+
+    @Test
+    void liveCourseChatSendsProgressAndCanCancelBeforeSaving() throws Exception {
+        var owner = register("live_course_chat_owner");
+        String chat = "/api/courses/" + course(owner, "实时对话") + "/knowledge/chat";
+        var first = mvc.perform(post(chat + "/live").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("question", "你好", "requestId", UUID.randomUUID(), "consent", true))))
+            .andExpect(request().asyncStarted()).andReturn();
+        String events = mvc.perform(asyncDispatch(first)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(events).contains("event:progress", "event:reply");
+        var current = tree(mvc.perform(get(chat).session(owner)).andExpect(status().isOk()).andReturn());
+        var requestId = UUID.randomUUID();
+        var pending = mvc.perform(post(chat + "/live").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("question", "等待停止的请求", "requestId", requestId, "consent", true,
+                "threadId", current.path("threadId").asText(), "lastTurn", current.path("turns").get(0).path("id").asLong()))))
+            .andExpect(request().asyncStarted()).andReturn();
+        try {
+            assertThat(LIVE_CHAT_STARTED.await(5, TimeUnit.SECONDS)).isTrue();
+            mvc.perform(delete(chat + "/live/" + requestId).session(owner).with(csrf())).andExpect(status().isNoContent());
+        } finally {
+            LIVE_CHAT_RESUME.countDown();
+        }
+        mvc.perform(asyncDispatch(pending)).andExpect(status().isOk()).andExpect(content().string(org.hamcrest.Matchers.not(
+            org.hamcrest.Matchers.containsString("event:reply"))));
+        mvc.perform(get(chat).session(owner)).andExpect(status().isOk()).andExpect(jsonPath("$.turns.length()").value(1));
     }
 
     private JsonNode chat(MockHttpSession user, String path, String question, JsonNode current) throws Exception {
@@ -785,6 +821,15 @@ class AcademicFlowsTest {
             if (request.path("tools").toString().contains("search_course_knowledge")) {
                 switch (latest) {
                     case "你好" -> answer(exchange, "你好，可以问我课件内容。");
+                    case "等待停止的请求" -> {
+                        LIVE_CHAT_STARTED.countDown();
+                        try {
+                            LIVE_CHAT_RESUME.await(8, TimeUnit.SECONDS);
+                        } catch (InterruptedException error) {
+                            Thread.currentThread().interrupt();
+                        }
+                        answer(exchange, "已被停止的回复");
+                    }
                     case "哪一页" -> callTool(exchange, "show_previous_sources", Map.of());
                     case "再举个例子" -> {
                         if (messages.toString().contains("课件里的 UNDO 是什么？")) {
