@@ -3,7 +3,8 @@ const view = $("#view");
 const dialog = $("#dialog");
 const state = {
   profile: null, csrf: null, ai: null, epoch: 0, selectedDay: null,
-  chapterCourse: null, knowledgeCourse: null, poll: null, toast: null
+  chapterCourse: null, knowledgeCourse: null, poll: null, toast: null,
+  knowledgeWrites: new Map(), closeKnowledgeEditor: null
 };
 const kinds = { ASSIGNMENT: "作业", LAB: "实验", EXAM: "考试", OTHER: "其他" };
 const chapterStates = { NOT_STARTED: "未学习", IN_PROGRESS: "学习中", COMPLETED: "已完成" };
@@ -59,7 +60,7 @@ function errorText(element, message) {
   element.textContent = message || "";
 }
 
-function modal(title, content, submit, submitLabel = "保存") {
+function modal(title, content, submit, submitLabel = "保存", isCurrent = () => true) {
   $("#dialog-title").textContent = title;
   $("#dialog-body").innerHTML = content;
   const error = $("#dialog-error");
@@ -68,22 +69,30 @@ function modal(title, content, submit, submitLabel = "保存") {
   errorText(error);
   button.textContent = submitLabel;
   button.disabled = false;
-  form.onsubmit = async event => {
+  const ownsDialog = () => form.onsubmit === onSubmit;
+  const close = () => {
+    if (ownsDialog() && dialog.open) dialog.close();
+  };
+  const onSubmit = async event => {
     event.preventDefault();
     button.disabled = true;
     errorText(error);
     try {
       const afterClose = await submit(new FormData(form));
-      dialog.close();
+      if (isCurrent()) close();
       if (typeof afterClose === "function") await afterClose();
     } catch (failure) {
-      if (dialog.open) errorText(error, failure.message);
-      else notify(failure.message);
+      if (isCurrent()) {
+        if (ownsDialog() && dialog.open) errorText(error, failure.message);
+        else notify(failure.message);
+      }
     } finally {
-      button.disabled = false;
+      if (ownsDialog() && isCurrent()) button.disabled = false;
     }
   };
+  form.onsubmit = onSubmit;
   if (!dialog.open) dialog.showModal();
+  return close;
 }
 
 $("#dialog-close").onclick = $("#dialog-cancel").onclick = () => dialog.close();
@@ -136,9 +145,11 @@ function calendarTime(item) {
 function showAuth() {
   state.epoch++;
   clearTimeout(state.poll);
+  closeKnowledgeEditor();
   if (dialog.open) dialog.close();
   state.profile = null;
   state.ai = null;
+  state.knowledgeWrites = new Map();
   adminView.page = 0;
   adminView.userId = "";
   state.chapterCourse = state.knowledgeCourse = state.selectedDay = null;
@@ -221,6 +232,7 @@ function navigate(route) {
 async function render() {
   if (!state.profile) return;
   clearTimeout(state.poll);
+  closeKnowledgeEditor();
   const epoch = ++state.epoch;
   const hash = location.hash.slice(1);
   const route = routes.has(hash) && (hash !== "admin" || state.profile.admin) ? hash : "home";
@@ -924,6 +936,21 @@ function answerMarkup(answer, base) {
     </div>` : ""}`;
 }
 
+function closeKnowledgeEditor() {
+  state.closeKnowledgeEditor?.();
+  state.closeKnowledgeEditor = null;
+}
+
+function trackKnowledgeWrite(writes, path, result) {
+  // Returning to a course waits for its pending writes before reading that resource.
+  const pending = Promise.allSettled([writes.get(path), result]);
+  writes.set(path, pending);
+  pending.then(() => {
+    if (writes.get(path) === pending) writes.delete(path);
+  });
+  return result;
+}
+
 async function knowledgePage(epoch) {
   const [courses, { embedding, answer }] = await Promise.all([api("/api/courses"), api("/api/ai/knowledge")]);
   const canAsk = answer.available;
@@ -935,17 +962,13 @@ async function knowledgePage(epoch) {
       panel("课程资料", empty("先创建课程，再上传该课程的资料。"));
     return;
   }
-  const base = `/api/courses/${course.id}/knowledge`;
-  let [documents, conversation] = await Promise.all([api(base + "/documents"), api(base + "/chat")]);
-  if (epoch !== state.epoch) return;
-
   view.innerHTML = pageHead("课程知识库", "",
     '<button class="primary" data-action="upload-file">上传资料</button>') +
     `<div class="page-filters">
       <label>课程<select id="knowledge-course">${options(courses.map(entry => [entry.id, entry.name]), course.id)}</select></label>
     </div>
     <div class="columns">
-      ${panel("课程资料", '<div id="document-list" aria-live="polite"></div>')}
+      ${panel("课程资料", '<div id="document-status" class="panel-body" aria-live="polite" hidden></div><div id="document-list" aria-live="polite"></div>')}
       <section class="panel ask-panel">
         <div class="panel-head"><h2>资料答疑</h2><button type="button" id="new-course-chat">新对话</button></div>
         <div id="course-chat-messages" class="course-chat-messages" role="log" aria-label="课程对话"></div>
@@ -962,120 +985,190 @@ async function knowledgePage(epoch) {
         <div id="course-chat-status" class="answer" aria-live="polite"></div>
       </section>
     </div>`;
-  $("#knowledge-course").onchange = event => { state.knowledgeCourse = Number(event.target.value); render(); };
-
-  const draw = () => {
-    $("#document-list").innerHTML = documents.map(document => documentRow(document, base)).join("") ||
-      empty("还没有资料。支持文本型 PDF、TXT 和 Markdown。");
-  };
-  const refresh = async () => {
-    clearTimeout(state.poll);
-    try {
-      const latest = await api(base + "/documents");
-      if (epoch !== state.epoch) return;
-      documents = latest;
-      draw();
-    } catch (failure) {
-      if (epoch === state.epoch) notify(failure.message);
-    }
-    queuePoll();
-  };
-  const queuePoll = () => {
-    if (epoch === state.epoch && documents.some(document => document.state === "INDEXING")) {
-      state.poll = setTimeout(refresh, 1800);
-    }
-  };
-  view.onclick = async event => {
-    const button = event.target.closest("[data-action]");
-    if (!button) return;
-    const id = Number(button.dataset.id);
-    const document = documents.find(entry => entry.id === id);
-    try {
-      switch (button.dataset.action) {
-        case "upload-file": fileEditor(base, null, embedding, refresh); break;
-        case "replace-file": fileEditor(base, document, embedding, refresh); break;
-        case "delete-file":
-          if (confirm(`删除「${document.name}」及其索引？`)) {
-            await jsonWrite("DELETE", `${base}/documents/${id}`);
-            await refresh();
-          }
-          break;
-        case "index-file":
-          if (!embedding.available) {
-            notify("课程知识库的向量服务尚未配置。");
-          } else if (confirm(`将「${document.name}」解析后的文本发送至 ${embedding.provider} 建立索引？`)) {
-            button.disabled = true;
-            await jsonWrite("POST", `${base}/documents/${id}/index`, { consent: true });
-            await refresh();
-          }
-          break;
-      }
-    } catch (failure) {
-      button.disabled = false;
-      notify(failure.message);
-    }
-  };
+  const selector = $("#knowledge-course");
+  const documentStatus = $("#document-status");
+  const documentList = $("#document-list");
   const form = $("#ask-form");
   const submit = $("button", form);
   const startChat = $("#new-course-chat");
   const output = $("#course-chat-status");
   const messages = $("#course-chat-messages");
-  const drawConversation = () => {
-    messages.innerHTML = conversation.turns.map(turn => `
-      <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(turn.question)}</p></article>
-      <article class="course-chat-assistant"><strong>课程助手</strong>${answerMarkup(turn.reply, base)}</article>
-    `).join("") || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
-    messages.scrollTop = messages.scrollHeight;
-  };
-  startChat.onclick = async () => {
-    startChat.disabled = true;
-    submit.disabled = true;
-    try {
-      const next = await jsonWrite("POST", base + "/chat/new");
-      if (epoch !== state.epoch) return;
-      conversation = next;
-      form.elements.question.value = "";
-      output.replaceChildren();
-      drawConversation();
-    } catch (failure) {
-      if (epoch === state.epoch) notify(failure.message);
-    } finally {
-      startChat.disabled = false;
-      submit.disabled = !canAsk;
+  const writes = state.knowledgeWrites;
+  let selection = 0;
+
+  function selectCourse(courseId) {
+    clearTimeout(state.poll);
+    closeKnowledgeEditor();
+    state.knowledgeCourse = courseId;
+    const selected = ++selection;
+    const isCurrent = () => epoch === state.epoch && selected === selection;
+    const base = `/api/courses/${courseId}/knowledge`;
+    const documentsPath = base + "/documents";
+    const chatPath = base + "/chat";
+    const writeDocuments = result => trackKnowledgeWrite(writes, documentsPath, result);
+    let documents = [];
+    let documentRequest = 0;
+    let conversation = null;
+    let chatBusy = false;
+
+    function loadError(container, failure, retry) {
+      if (failure.status === 401) {
+        state.csrf = null;
+        showAuth();
+      } else {
+        container.innerHTML = `<p class="error" role="alert">${h(failure.message)}</p>
+          <p><button type="button">重试</button></p>`;
+        $("button", container).onclick = () => retry();
+      }
     }
-  };
-  form.onsubmit = async event => {
-    event.preventDefault();
-    const data = new FormData(form);
-    const question = data.get("question").trim();
-    if (!question) return;
-    submit.disabled = true;
-    startChat.disabled = true;
-    output.innerHTML = '<p class="hint" role="status">课程助手正在回复…</p>';
-    try {
-      const next = await jsonWrite("POST", base + "/chat", {
+
+    async function refreshDocuments(showLoading = true) {
+      if (!isCurrent()) return;
+      clearTimeout(state.poll);
+      const request = ++documentRequest;
+      const isLatest = () => isCurrent() && request === documentRequest;
+      if (showLoading) {
+        documentStatus.hidden = false;
+        documentStatus.innerHTML = '<p class="hint" role="status">正在加载课程资料…</p>';
+      }
+      try {
+        const pending = writes.get(documentsPath);
+        if (pending) await pending;
+        if (!isLatest()) return;
+        const latest = await api(documentsPath);
+        if (!isLatest()) return;
+        documents = latest;
+        documentList.innerHTML = documents.map(document => documentRow(document, base)).join("") ||
+          empty("还没有资料。支持文本型 PDF、TXT 和 Markdown。");
+        documentStatus.hidden = true;
+        if (documents.some(document => document.state === "INDEXING")) {
+          state.poll = setTimeout(() => refreshDocuments(false), 1800);
+        }
+      } catch (failure) {
+        if (isLatest()) {
+          documentStatus.hidden = false;
+          loadError(documentStatus, failure, refreshDocuments);
+        }
+      }
+    }
+
+    view.onclick = async event => {
+      const button = event.target.closest("[data-action]");
+      if (!button || !isCurrent()) return;
+      const action = button.dataset.action;
+      const id = Number(button.dataset.id);
+      const document = documents.find(entry => entry.id === id);
+      if (action === "upload-file" || (action === "replace-file" && document)) {
+        state.closeKnowledgeEditor = fileEditor(base, document, embedding, writeDocuments, refreshDocuments, isCurrent);
+        return;
+      }
+      if (!document) return;
+      try {
+        if (action === "delete-file" && confirm(`删除「${document.name}」及其索引？`)) {
+          await writeDocuments(jsonWrite("DELETE", `${documentsPath}/${id}`));
+          await refreshDocuments();
+        } else if (action === "index-file") {
+          if (!embedding.available) {
+            notify("课程知识库的向量服务尚未配置。");
+          } else if (confirm(`将「${document.name}」解析后的文本发送至 ${embedding.provider} 建立索引？`)) {
+            button.disabled = true;
+            await writeDocuments(jsonWrite("POST", `${documentsPath}/${id}/index`, { consent: true }));
+            await refreshDocuments();
+          }
+        }
+      } catch (failure) {
+        if (!isCurrent()) return;
+        button.disabled = false;
+        notify(failure.message);
+      }
+    };
+
+    function updateChatControls() {
+      form.elements.question.disabled = !conversation;
+      if (form.elements.consent) form.elements.consent.disabled = !conversation;
+      startChat.disabled = !conversation || chatBusy;
+      submit.disabled = !canAsk || startChat.disabled;
+    }
+
+    function drawConversation() {
+      messages.innerHTML = conversation.turns.map(turn => `
+        <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(turn.question)}</p></article>
+        <article class="course-chat-assistant"><strong>课程助手</strong>${answerMarkup(turn.reply, base)}</article>
+      `).join("") || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
+      messages.scrollTop = messages.scrollHeight;
+    }
+
+    async function loadConversation() {
+      messages.innerHTML = '<p class="hint" role="status">正在加载课程对话…</p>';
+      try {
+        const pending = writes.get(chatPath);
+        if (pending) await pending;
+        if (!isCurrent()) return;
+        const next = await api(chatPath);
+        if (!isCurrent()) return;
+        conversation = next;
+        drawConversation();
+        updateChatControls();
+      } catch (failure) {
+        if (isCurrent()) loadError(messages, failure, loadConversation);
+      }
+    }
+
+    async function writeChat(path, body, onSuccess) {
+      chatBusy = true;
+      updateChatControls();
+      try {
+        const next = await trackKnowledgeWrite(writes, chatPath, jsonWrite("POST", path, body));
+        if (!isCurrent()) return;
+        conversation = next;
+        onSuccess();
+        output.replaceChildren();
+        drawConversation();
+      } catch (failure) {
+        if (isCurrent()) output.innerHTML = `<p class="error" role="alert">${h(failure.message)}</p>`;
+      } finally {
+        if (isCurrent()) {
+          chatBusy = false;
+          updateChatControls();
+        }
+      }
+    }
+
+    startChat.onclick = () => {
+      if (!isCurrent() || !conversation || chatBusy) return;
+      output.replaceChildren();
+      return writeChat(chatPath + "/new", undefined, () => { form.elements.question.value = ""; });
+    };
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (!isCurrent() || !conversation || chatBusy || !canAsk) return;
+      const data = new FormData(form);
+      const question = data.get("question").trim();
+      if (!question || !data.has("consent")) return;
+      output.innerHTML = '<p class="hint" role="status">课程助手正在回复…</p>';
+      return writeChat(chatPath, {
         question, consent: data.has("consent"), threadId: conversation.threadId,
         lastTurn: conversation.turns.at(-1)?.id ?? 0
+      }, () => {
+        if (form.elements.question.value.trim() === question) form.elements.question.value = "";
       });
-      if (epoch !== state.epoch) return;
-      conversation = next;
-      if (form.elements.question.value.trim() === question) form.elements.question.value = "";
-      output.replaceChildren();
-      drawConversation();
-    } catch (failure) {
-      if (epoch === state.epoch) output.innerHTML = `<p class="error" role="alert">${h(failure.message)}</p>`;
-    } finally {
-      submit.disabled = !canAsk;
-      startChat.disabled = false;
-    }
-  };
-  draw();
-  drawConversation();
-  queuePoll();
+    };
+
+    documentList.replaceChildren();
+    form.reset();
+    output.replaceChildren();
+    updateChatControls();
+    refreshDocuments();
+    loadConversation();
+  }
+
+  selector.onchange = () => selectCourse(Number(selector.value));
+  selectCourse(course.id);
 }
 
-function fileEditor(base, document, embedding, refresh) {
-  modal(document ? "替换课程资料" : "上传课程资料", `
+function fileEditor(base, document, embedding, writeDocuments, refresh, isCurrent) {
+  const accountWrites = state.knowledgeWrites;
+  return modal(document ? "替换课程资料" : "上传课程资料", `
     ${document ? `<p class="notice">替换「${h(document.name)}」会清理旧索引。</p>` : ""}
     <label>文档<input type="file" name="file" accept=".pdf,.txt,.md,.markdown" required></label>
     <p class="hint">支持文本型 PDF 和 UTF-8 TXT、Markdown。单个文件最大 90 MB。</p>
@@ -1085,18 +1178,23 @@ function fileEditor(base, document, embedding, refresh) {
     const indexNow = data.has("indexNow");
     data.delete("indexNow");
     const path = base + "/documents" + (document ? "/" + document.id : "");
-    const uploaded = await jsonWrite(document ? "PUT" : "POST", path, data);
-    return async () => {
-      if (indexNow && uploaded.state !== "READY") {
-        try {
-          await jsonWrite("POST", `${base}/documents/${uploaded.id}/index`, { consent: true });
-        } catch (failure) {
-          notify("文档已保存。" + failure.message);
-        }
+    const upload = jsonWrite(document ? "PUT" : "POST", path, data);
+    const completion = writeDocuments(upload.then(async uploaded => {
+      if (!indexNow || uploaded.state === "READY" || accountWrites !== state.knowledgeWrites) return;
+      try {
+        await jsonWrite("POST", `${base}/documents/${uploaded.id}/index`, { consent: true });
+      } catch (failure) {
+        return failure.message;
       }
+    }));
+    await upload;
+    return async () => {
+      const indexError = await completion;
+      if (!isCurrent()) return;
+      if (indexError) notify("文档已保存。" + indexError);
       await refresh();
     };
-  }, document ? "确认替换" : "上传");
+  }, document ? "确认替换" : "上传", isCurrent);
 }
 
 async function start() {
