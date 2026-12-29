@@ -1,0 +1,37 @@
+server:
+  address: "${ACADEMIC_BIND_ADDRESS:127.0.0.1}"
+  servlet:
+    session:
+      cookie:
+        http-only: true
+        same-site: lax
+spring:
+  application:
+    name: academic-workspace
+  datasource:
+    url: jdbc:h2:file:./data/academic
+    username: sa
+    password: ""
+  sql:
+    init:
+      mode: always
+  servlet:
+    multipart:
+      max-file-size: 100MB
+      max-request-size: 101MB
+      file-size-threshold: 0B
+academic:
+  weixin:
+    agent-enabled: "${ACADEMIC_WEIXIN_AGENT_ENABLED:true}"
+    state-dir: "${ACADEMIC_WEIXIN_STATE_DIR:data/weixin}"
+    encryption-key: "${ACADEMIC_WEIXIN_STATE_KEY:}"
+  ai:
+    base-url: "${ACADEMIC_AI_BASE_URL:https://api.openai.com/v1}"
+    api-key: "${ACADEMIC_AI_API_KEY:}"
+    chat-model: "${ACADEMIC_AI_CHAT_MODEL:gpt-4o-mini}"
+    vision-model: "${ACADEMIC_AI_VISION_MODEL:gpt-4o-mini}"
+    embedding-model: "${ACADEMIC_AI_EMBEDDING_MODEL:text-embedding-3-small}"
+    minimum-similarity: "${ACADEMIC_AI_MINIMUM_SIMILARITY:0.32}"
+    agent-base-url: "${ACADEMIC_AGENT_AI_BASE_URL:${academic.ai.base-url}}"
+    agent-api-key: "${ACADEMIC_AGENT_AI_API_KEY:${academic.ai.api-key}}"
+    agent-chat-model: "${ACADEMIC_AGENT_AI_CHAT_MODEL:${academic.ai.chat-model}}"

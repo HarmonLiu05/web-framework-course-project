@@ -17,3 +17,7 @@
 .env.*
 !.env.example
 *.log
+
+# Local database and Word lock files
+/data/
+~$*.docx

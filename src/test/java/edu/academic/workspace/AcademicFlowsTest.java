@@ -1,0 +1,714 @@
+package edu.academic.workspace;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import edu.academic.workspace.agent.AcademicAgent;
+import edu.academic.workspace.agent.WeixinReminders;
+import edu.academic.workspace.agent.WorkspaceFiles;
+import edu.academic.workspace.identity.Accounts;
+import edu.academic.workspace.weixin.WeixinAccounts;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockHttpSession;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+@SpringBootTest(properties = {"spring.datasource.url=jdbc:h2:mem:academic-test;DB_CLOSE_DELAY=-1",
+    "academic.weixin.agent-enabled=false", "academic.weixin.encryption-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
+@AutoConfigureMockMvc
+class AcademicFlowsTest {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final HttpServer MODEL = startModel();
+    private static final String PASSWORD = "test-only-password";
+
+    @Autowired MockMvc mvc;
+    @Autowired AcademicAgent agent;
+    @Autowired WorkspaceFiles workspaceFiles;
+    @Autowired WeixinReminders reminders;
+    @Autowired JdbcClient db;
+    @Autowired Accounts accounts;
+    @Autowired WeixinAccounts weixin;
+    @Autowired PasswordEncoder passwordEncoder;
+
+    @DynamicPropertySource
+    static void models(DynamicPropertyRegistry registry) {
+        registry.add("academic.ai.base-url", () -> "http://127.0.0.1:" + MODEL.getAddress().getPort() + "/v1");
+        registry.add("academic.ai.api-key", () -> "test-key");
+        registry.add("academic.ai.agent-api-key", () -> "test-agent-key");
+        registry.add("academic.ai.vision-model", () -> "test-vision");
+        registry.add("academic.admin.username", () -> "admin_owner");
+        registry.add("academic.admin.ai-rates", () -> "{\"127.0.0.1/gpt-4o-mini\":{\"currency\":\"USD\",\"input\":2,\"output\":4,\"cachedInput\":1}}");
+    }
+
+    @AfterAll
+    static void stopModel() {
+        MODEL.stop(0);
+    }
+
+    @Test
+    void adminDashboardIsProtectedAndPricesReportedUsage() throws Exception {
+        var regular = register("metered_owner");
+        mvc.perform(get("/api/admin")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/admin").session(regular)).andExpect(status().isForbidden());
+        mvc.perform(post("/api/session/register").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("username", "admin_owner", "password", PASSWORD))))
+            .andExpect(status().isConflict());
+        db.sql("INSERT INTO app_user(username,password_hash) VALUES (?,?)")
+            .params("admin_owner", passwordEncoder.encode(PASSWORD)).update();
+        var admin = login("admin_owner");
+        mvc.perform(get("/api/session").session(admin)).andExpect(jsonPath("$.admin").value(true));
+        var connection = bindWeixin(regular, "metered-weixin");
+        mvc.perform(put("/api/agent/weixin/consent").session(regular).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"enabled\":true}")).andExpect(status().isNoContent());
+        assertThat(talk(connection, UUID.randomUUID(), "测试管理员用量记录")).contains("用量测试完成");
+        mvc.perform(get("/api/admin").session(admin).param("userId", Long.toString(connection.userId())))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.usage[0].inputTokens").value(1000))
+            .andExpect(jsonPath("$.usage[0].outputTokens").value(500))
+            .andExpect(jsonPath("$.usage[0].estimatedCost").value(0.00375))
+            .andExpect(jsonPath("$.usage[0].source").value("PLATFORM"));
+    }
+
+    @Test
+    void accountAndChapterStateArePrivateAndSurviveNewSession() throws Exception {
+        mvc.perform(get("/api/courses")).andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/session/register").contentType(MediaType.APPLICATION_JSON)
+            .content("{\"username\":\"outside\",\"password\":\"test-only-password\"}"))
+            .andExpect(status().isForbidden());
+
+        MockHttpSession owner = register("chapter_owner");
+        MockHttpSession other = register("chapter_other");
+        long course = course(owner, "数据库系统");
+        String chapters = "/api/courses/" + course + "/chapters";
+        long chapter = id(mvc.perform(post(chapters).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"name\":\"日志恢复\",\"position\":1,\"status\":\"NOT_STARTED\"}"))
+            .andExpect(status().isCreated()).andReturn());
+        String statusUrl = chapters + "/" + chapter + "/status";
+        mvc.perform(patch(statusUrl).session(other).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"status\":\"COMPLETED\"}")).andExpect(status().isNotFound());
+        mvc.perform(patch(statusUrl).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"status\":\"IN_PROGRESS\"}")).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+        mvc.perform(patch(statusUrl).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"status\":\"COMPLETED\"}")).andExpect(jsonPath("$.status").value("COMPLETED"));
+        mvc.perform(post("/api/session/logout").session(owner).with(csrf())).andExpect(status().isNoContent());
+
+        mvc.perform(get(chapters).session(login("chapter_owner")))
+            .andExpect(status().isOk()).andExpect(jsonPath("$[0].status").value("COMPLETED"))
+            .andExpect(jsonPath("$[0].completionRate").doesNotExist());
+        mvc.perform(get(chapters).session(other)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void importedNoticesRequireConfirmationAndRepeatedSubmissionDoesNotDuplicate() throws Exception {
+        MockHttpSession user = register("schedule_owner");
+        long course = course(user, "计算机网络");
+        String items = "/api/schedule/items";
+        mvc.perform(multipart("/api/schedule/extract").param("text", "请交实验报告，时间待定")
+            .session(user).with(csrf())).andExpect(status().isBadRequest());
+        mvc.perform(multipart("/api/schedule/extract").param("text", "请交实验报告，时间待定")
+            .param("consent", "true").session(user).with(csrf()))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.dueAt").isEmpty())
+            .andExpect(jsonPath("$.missing").isArray());
+
+        byte[] png = Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jh1sAAAAASUVORK5CYII=");
+        mvc.perform(multipart("/api/schedule/extract").file(new MockMultipartFile("screenshot", "notice.png", "image/png", png))
+            .param("consent", "true").session(user).with(csrf()))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.startsAt").value("2030-12-30T14:00:00"));
+        mvc.perform(get(items).session(user)).andExpect(jsonPath("$.length()").value(0));
+
+        UUID key = UUID.randomUUID();
+        String input = """
+            {"title":"实验报告","kind":"LAB","source":"雨课堂","courseId":%d,
+             "dueAt":"2024-12-30T14:00:00","submissionId":"%s"}
+            """.formatted(course, key);
+        long item = id(mvc.perform(post(items).session(user).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(input))
+            .andExpect(status().isCreated()).andExpect(jsonPath("$.dueAt").value("2024-12-30T06:00:00Z"))
+            .andExpect(jsonPath("$.overdue").value(true)).andReturn());
+        mvc.perform(post(items).session(user).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(input))
+            .andExpect(status().isCreated()).andExpect(jsonPath("$.id").value(item));
+        mvc.perform(post(items).session(user).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(input.replace(key.toString(), UUID.randomUUID().toString())))
+            .andExpect(status().isConflict());
+        mvc.perform(patch(items + "/" + item + "/completion").session(user).with(csrf())
+            .contentType(MediaType.APPLICATION_JSON).content("{\"completed\":true}"))
+            .andExpect(jsonPath("$.overdue").value(false));
+        mvc.perform(delete("/api/courses/" + course).session(user).with(csrf())).andExpect(status().isNoContent());
+        mvc.perform(get(items).session(user)).andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].courseId").isEmpty());
+    }
+
+    @Test
+    void pdfCitationsStayWithinTheirCourseAndReplacementInvalidatesOldIndex() throws Exception {
+        MockHttpSession owner = register("knowledge_owner");
+        MockHttpSession other = register("knowledge_other");
+        long course = course(owner, "Database");
+        long secondCourse = course(owner, "Other course");
+        String base = "/api/courses/" + course + "/knowledge";
+        byte[] source = pdf();
+        MockMultipartFile file = new MockMultipartFile("file", "recovery.pdf", "application/pdf", source);
+        long document = id(mvc.perform(multipart(base + "/documents").file(file).session(owner).with(csrf()))
+            .andExpect(status().isCreated()).andReturn());
+        String doc = base + "/documents/" + document;
+        mvc.perform(get(doc + "/download").session(other)).andExpect(status().isNotFound());
+        mvc.perform(get(doc + "/download").session(owner)).andExpect(status().isOk()).andExpect(content().bytes(source));
+        mvc.perform(multipart(base + "/documents").file(file).session(owner).with(csrf()))
+            .andExpect(jsonPath("$.id").value(document));
+        mvc.perform(post(doc + "/index").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"consent\":false}")).andExpect(status().isBadRequest());
+        index(owner, doc, "READY");
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.sufficient").value(true))
+            .andExpect(jsonPath("$.citations[0].documentName").value("recovery.pdf"))
+            .andExpect(jsonPath("$.citations[0].page").value(1));
+        ask(owner, base, "海洋地理").andExpect(jsonPath("$.sufficient").value(false));
+        ask(owner, "/api/courses/" + secondCourse + "/knowledge", "What is UNDO?")
+            .andExpect(jsonPath("$.sufficient").value(false));
+
+        MockMultipartFile replacement = new MockMultipartFile("file", "update.md", "text/markdown",
+            "# Recovery\nNew document about logs".getBytes(StandardCharsets.UTF_8));
+        mvc.perform(multipart(HttpMethod.PUT, doc).file(replacement).session(owner).with(csrf()))
+            .andExpect(jsonPath("$.state").value("UPLOADED")).andExpect(jsonPath("$.version").value(2));
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.sufficient").value(false));
+        index(owner, doc, "READY");
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.citations[0].section").value("Recovery"));
+        mvc.perform(delete(doc).session(owner).with(csrf())).andExpect(status().isNoContent());
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.sufficient").value(false));
+
+        MockMultipartFile blank = new MockMultipartFile("file", "blank.txt", "text/plain", "  ".getBytes());
+        long failed = id(mvc.perform(multipart(base + "/documents").file(blank).session(owner).with(csrf())).andReturn());
+        index(owner, base + "/documents/" + failed, "FAILED");
+    }
+
+    @Test
+    void weixinAgentBindsAnOwnerAndUsesTheSameDeadlinesAndWorkspace() throws Exception {
+        String agentPath = "/api/agent/weixin";
+        MockHttpSession owner = register("agent_owner");
+        MockHttpSession other = register("agent_other");
+        mvc.perform(get(agentPath)).andExpect(status().isUnauthorized());
+        mvc.perform(post(agentPath + "/connect").session(owner).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"enabled\":false}")).andExpect(status().isForbidden());
+        var connection = bindWeixin(owner, "owner-weixin");
+
+        addDeadline(owner, "DDL owner draft");
+        addDeadline(other, "DDL private other");
+        assertThat(talk(connection, UUID.randomUUID(), "明天DDL"))
+            .contains("DDL owner draft").doesNotContain("DDL private other");
+        assertThat(agent.onText(connection.userId(), connection.id(), "other-weixin", UUID.randomUUID(), "明天DDL")).isNull();
+
+        UUID noteId = UUID.randomUUID();
+        assertThat(talk(connection, noteId, "记住 优先交作业")).contains("已保存");
+        talk(connection, noteId, "记住 优先交作业");
+        mvc.perform(get(agentPath).session(login("agent_owner"))).andExpect(status().isOk())
+            .andExpect(jsonPath("$.notes.length()").value(1))
+            .andExpect(jsonPath("$.notes[0].text").value("优先交作业"))
+            .andExpect(jsonPath("$.turns[0].tool").value("list_deadlines"));
+        mvc.perform(get(agentPath).session(other)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.notes.length()").value(0)).andExpect(jsonPath("$.turns.length()").value(0));
+
+        String naturalQuestion = "我明天要先做哪一项？";
+        assertThat(talk(connection, UUID.randomUUID(), naturalQuestion)).doesNotContain("工具结果");
+        mvc.perform(put(agentPath + "/consent").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"enabled\":true}")).andExpect(status().isNoContent());
+        assertThat(talk(connection, UUID.randomUUID(), naturalQuestion))
+            .contains("工具结果：DDL owner draft", "上下文已加载").doesNotContain("DDL private other");
+
+        talk(connection, UUID.randomUUID(), "新对话");
+        mvc.perform(get(agentPath).session(owner)).andExpect(jsonPath("$.turns.length()").value(0))
+            .andExpect(jsonPath("$.notes.length()").value(1));
+        mvc.perform(delete(agentPath + "/binding").session(owner).with(csrf())).andExpect(status().isNoContent());
+        assertThat(talk(connection, UUID.randomUUID(), "明天DDL")).isNull();
+    }
+
+    @Test
+    void workspaceFilesAreReadableFromBothEntrancesAndRemainPrivate() throws Exception {
+        String base = "/api/agent/weixin/files";
+        MockHttpSession owner = register("file_workspace_owner");
+        MockHttpSession other = register("file_workspace_other");
+        var connection = bindWeixin(owner, "weixin-file-owner");
+        long userId = connection.userId();
+        UUID webFile = UUID.randomUUID();
+        byte[] webText = "网页上传的实验要求".getBytes(StandardCharsets.UTF_8);
+        mvc.perform(multipart(base).file(new MockMultipartFile("file", "report.txt", "text/plain", webText))
+            .param("uploadId", webFile.toString()).session(owner).with(csrf())).andExpect(status().isCreated());
+        assertThat(talk(connection, UUID.randomUUID(), "读文件 report.txt")).contains("网页上传的实验要求");
+
+        UUID incoming = UUID.randomUUID();
+        byte[] incomingDocument = docx();
+        workspaceFiles.store(userId, incoming, "notice.docx", incomingDocument, WorkspaceFiles.Source.WEIXIN);
+        workspaceFiles.store(userId, incoming, "notice.docx", incomingDocument, WorkspaceFiles.Source.WEIXIN);
+        mvc.perform(get(base).session(owner)).andExpect(jsonPath("$.length()").value(2));
+        mvc.perform(get(base + "/" + incoming + "/preview").session(owner))
+            .andExpect(jsonPath("$.text").value("微信发送的文件正文"));
+        mvc.perform(get(base + "/" + incoming + "/download").session(owner)).andExpect(content().bytes(incomingDocument));
+        mvc.perform(get(base + "/" + incoming + "/preview").session(other)).andExpect(status().isNotFound());
+        mvc.perform(get(base + "/" + webFile + "/download").session(other)).andExpect(status().isNotFound());
+        mvc.perform(put("/api/agent/weixin/consent").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"enabled\":true}")).andExpect(status().isNoContent());
+        assertThat(talk(connection, UUID.randomUUID(), "检查普通对话是否包含文件正文"))
+            .isEqualTo("普通对话没有加载文件正文");
+        var sentNames = new ArrayList<String>();
+        AcademicAgent.FileSender transport = (name, bytes) -> {
+            sentNames.add(name);
+            assertThat(bytes).isEqualTo(webText);
+        };
+        UUID sendEvent = UUID.randomUUID();
+        assertThat(agent.onText(userId, connection.id(), connection.sender(), sendEvent, "请发回 report.txt", transport))
+            .contains("已发回原件");
+        agent.onText(userId, connection.id(), connection.sender(), sendEvent, "请发回 report.txt", transport);
+        agent.onText(userId, connection.id(), connection.sender(), UUID.randomUUID(), "别发回 report.txt", transport);
+        assertThat(sentNames).containsExactly("report.txt");
+    }
+
+    @Test
+    void personalModelsKeepCredentialsPrivateAndPreserveKeyWhenChangingModel() throws Exception {
+        var owner = register("personal_model_owner");
+        var other = register("personal_model_other");
+        String modelPath = "/api/agent/weixin/model";
+        String apiKey = "test-only-agent-secret";
+        var saved = Map.of("provider", "PICPI", "model", "gpt-6.1-terra", "apiKey", apiKey);
+        mvc.perform(put(modelPath).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(saved))).andExpect(status().isNoContent());
+        mvc.perform(put(modelPath + "/platform").session(owner).with(csrf())).andExpect(status().isNoContent());
+        mvc.perform(get("/api/agent/weixin").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.model.enabled").value(false))
+            .andExpect(jsonPath("$.model.model").value("gpt-6.1-terra"))
+            .andExpect(jsonPath("$.modelAvailable").value(true));
+        mvc.perform(put(modelPath).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"provider\":\"PICPI\",\"model\":\"test-alternate\",\"apiKey\":\"\"}"))
+            .andExpect(status().isNoContent());
+        var result = mvc.perform(get("/api/agent/weixin").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.model.enabled").value(true))
+            .andExpect(jsonPath("$.model.model").value("test-alternate")).andReturn();
+        assertThat(result.getResponse().getContentAsString()).doesNotContain(apiKey);
+        mvc.perform(get("/api/agent/weixin").session(other)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.model").doesNotExist());
+        mvc.perform(put(modelPath).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"provider\":\"OPENAI\",\"model\":\"test-alternate\",\"apiKey\":\"\"}"))
+            .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void naturalLanguageToolsUseOwnedDataAndKeepReferencesAcrossTurns() throws Exception {
+        var owner = register("natural_owner");
+        var other = register("natural_other");
+        var connection = bindWeixin(owner, "natural-weixin-owner");
+        var otherConnection = bindWeixin(other, "natural-weixin-other");
+        grantAgentConsent(owner);
+        grantAgentConsent(other);
+        addDeadline(owner, "实验报告甲");
+        addDeadline(other, "实验报告乙");
+
+        UUID reminder = UUID.randomUUID();
+        assertThat(talk(connection, reminder, "实验报告截止前半小时提醒我"))
+            .contains("已设置微信提醒", "实验报告甲", "10:00").doesNotContain("实验报告乙");
+        talk(connection, reminder, "实验报告截止前半小时提醒我");
+        assertThat(talk(connection, UUID.randomUUID(), "明天最早交什么？"))
+            .contains("实验报告甲").doesNotContain("实验报告乙");
+        assertThat(talk(connection, UUID.randomUUID(), "提前一小时提醒我"))
+            .contains("已设置微信提醒", "实验报告甲", "09:30");
+        mvc.perform(get("/api/agent/weixin/reminders").session(owner))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(2));
+        mvc.perform(get("/api/agent/weixin/reminders").session(other))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+
+        workspaceFiles.store(connection.userId(), UUID.randomUUID(), "我发的.pdf", pdf(), WorkspaceFiles.Source.WEIXIN);
+        workspaceFiles.store(connection.userId(), UUID.randomUUID(), "网页的.pdf", pdf(), WorkspaceFiles.Source.WEB);
+        workspaceFiles.store(otherConnection.userId(), UUID.randomUUID(), "其他人的.pdf", pdf(), WorkspaceFiles.Source.WEIXIN);
+        assertThat(talk(connection, UUID.randomUUID(), "总结一下我刚发的 PDF"))
+            .contains("我发的.pdf", "UNDO rolls back").doesNotContain("其他人的.pdf", "网页的.pdf");
+        assertThat(talk(otherConnection, UUID.randomUUID(), "总结一下我刚发的 PDF"))
+            .contains("其他人的.pdf").doesNotContain("我发的.pdf");
+
+        long ownedCourse = course(owner, "数据库系统");
+        long otherCourse = course(other, "数据库系统");
+        for (var session : List.of(owner, other)) {
+            boolean own = session == owner;
+            var file = new MockMultipartFile("file", own ? "课程甲.pdf" : "课程乙.pdf", "application/pdf", pdf());
+            mvc.perform(multipart("/api/courses/" + (own ? ownedCourse : otherCourse) + "/knowledge/documents")
+                .file(file).session(session).with(csrf())).andExpect(status().isCreated());
+        }
+        assertThat(talk(connection, UUID.randomUUID(), "数据库系统课件里，UNDO 是什么？"))
+            .contains("课程甲.pdf", "第1页").doesNotContain("课程乙.pdf");
+    }
+
+    @Test
+    void screenshotDraftRequiresMissingTimeAndExplicitConfirmation() throws Exception {
+        var owner = register("notice_owner");
+        var other = register("notice_other");
+        var connection = bindWeixin(owner, "draft-owner");
+        var otherConnection = bindWeixin(other, "draft-other");
+        grantAgentConsent(owner);
+        grantAgentConsent(other);
+        byte[] screenshot = Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII=");
+        UUID image = UUID.randomUUID();
+        assertThat(agent.receiveImage(connection.userId(), connection.id(), otherConnection.sender(), image, screenshot)).isFalse();
+        assertThat(agent.receiveImage(connection.userId(), connection.id(), connection.sender(), image, screenshot)).isTrue();
+        assertThat(talk(connection, UUID.randomUUID(), "截图里写了什么？")).contains("原图已读取");
+        assertThat(talk(otherConnection, UUID.randomUUID(), "截图里写了什么？")).contains("重新发送");
+        assertThat(talk(connection, UUID.randomUUID(), "帮我加一下")).contains("学业日程草稿", "报告截图", "补充具体日期和时间");
+        assertThat(talk(connection, UUID.randomUUID(), "确认添加")).contains("请先补充");
+        assertThat(talk(otherConnection, UUID.randomUUID(), "确认添加")).contains("没有可确认的草稿");
+        int accountYear = LocalDate.now(ZoneId.of("Asia/Shanghai")).getYear();
+        assertThat(talk(connection, UUID.randomUUID(), "截止时间就在图里，你看不到吗？"))
+            .contains("报告截图", accountYear + "-12-30 20:00", "截图原文 12月30日 20:00", "确认添加");
+        assertThat(talk(connection, UUID.randomUUID(), "截止时间是2030年1月2日20:00"))
+            .contains("2030-01-02 20:00", "确认添加");
+        mvc.perform(get("/api/schedule/items").session(owner)).andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+        assertThat(talk(connection, UUID.randomUUID(), "确认添加")).contains("已添加到学业日程", "报告截图");
+        assertThat(talk(connection, UUID.randomUUID(), "确认添加")).contains("已经确认过");
+        mvc.perform(get("/api/schedule/items").session(owner))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1)).andExpect(jsonPath("$[0].title").value("报告截图"));
+        mvc.perform(get("/api/schedule/items").session(other)).andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+        mvc.perform(get("/api/agent/weixin/files/" + image + "/download").session(other)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void reminderResumesOnNewWeixinContextAndIsNotDispatchedTwice() throws Exception {
+        String base = "/api/agent/weixin/reminders";
+        MockHttpSession owner = register("reminder_owner");
+        MockHttpSession other = register("reminder_other");
+        String sender = "weixin-reminder-owner";
+        var account = bindWeixin(owner, sender);
+        UUID id = UUID.randomUUID();
+        String localTime = LocalDateTime.now(ZoneId.of("Asia/Shanghai")).plusMinutes(10).toString();
+        var input = Map.of("id", id, "message", "交实验报告", "dueAt", localTime);
+        mvc.perform(post(base).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(input))).andExpect(status().isCreated())
+            .andExpect(jsonPath("$.state").value("PENDING"));
+        mvc.perform(delete(base + "/" + id).session(other).with(csrf())).andExpect(status().isNotFound());
+        assertThat(reminders.due(account)).isEmpty();
+
+        db.sql("UPDATE agent_reminder SET due_at = ? WHERE id = ?").params(OffsetDateTime.now().minusMinutes(1), id).update();
+        var withoutContext = reminders.due(account).getFirst();
+        assertThat(withoutContext.context()).isNull();
+        assertThat(reminders.claim(account, withoutContext)).isTrue();
+        assertThat(reminders.claim(account, withoutContext)).isFalse();
+        reminders.complete(account, id, WeixinReminders.State.WAITING_CONTEXT);
+        assertThat(reminders.due(account)).isEmpty();
+
+        weixin.capture(account, sender, "test-old-context");
+        var firstAttempt = reminders.due(account).getFirst();
+        assertThat(firstAttempt.context()).isEqualTo("test-old-context");
+        assertThat(reminders.claim(account, firstAttempt)).isTrue();
+        reminders.complete(account, id, WeixinReminders.State.WAITING_CONTEXT);
+        assertThat(reminders.due(account)).isEmpty();
+        weixin.capture(account, sender, "test-new-context");
+        var retry = reminders.due(account).getFirst();
+        assertThat(retry.context()).isEqualTo("test-new-context");
+        assertThat(retry.sender()).isEqualTo(sender);
+        assertThat(reminders.claim(account, retry)).isTrue();
+        reminders.complete(account, id, WeixinReminders.State.ACCEPTED);
+        assertThat(reminders.due(account)).isEmpty();
+        mvc.perform(get(base).session(owner)).andExpect(jsonPath("$[0].state").value("ACCEPTED"))
+            .andExpect(jsonPath("$[0].context").doesNotExist());
+    }
+
+    private WeixinAccounts.Connection bindWeixin(MockHttpSession session, String sender) throws Exception {
+        String username = tree(mvc.perform(get("/api/session").session(session)).andExpect(status().isOk())
+            .andReturn()).path("username").asText();
+        long userId = accounts.loadUserByUsername(username).id();
+        return weixin.bind(userId, "bot-" + sender, sender, URI.create("https://ilinkai.weixin.qq.com"), "test-token", false);
+    }
+
+    private void grantAgentConsent(MockHttpSession session) throws Exception {
+        mvc.perform(put("/api/agent/weixin/consent").session(session).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"enabled\":true}")).andExpect(status().isNoContent());
+    }
+
+    private String talk(WeixinAccounts.Connection connection, UUID id, String text) {
+        return agent.onText(connection.userId(), connection.id(), connection.sender(), id, text);
+    }
+
+    private void addDeadline(MockHttpSession user, String title) throws Exception {
+        String dueAt = LocalDate.now(ZoneId.of("Asia/Shanghai")).plusDays(1).atTime(10, 30).toString();
+        mvc.perform(post("/api/schedule/items").session(user).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("title", title, "kind", "ASSIGNMENT", "source", "课堂",
+                "dueAt", dueAt, "submissionId", UUID.randomUUID())))).andExpect(status().isCreated());
+    }
+
+    private void index(MockHttpSession owner, String doc, String expected) throws Exception {
+        mvc.perform(post(doc + "/index").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"consent\":true}")).andExpect(status().isAccepted());
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            MvcResult result = mvc.perform(get(doc).session(owner)).andExpect(status().isOk()).andReturn();
+            assertThat(tree(result).path("state").asText()).withFailMessage(result.getResponse().getContentAsString())
+                .isEqualTo(expected);
+        });
+    }
+
+    private org.springframework.test.web.servlet.ResultActions ask(MockHttpSession user, String base, String question)
+        throws Exception {
+        return mvc.perform(post(base + "/ask").session(user).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("question", question, "consent", true))))
+            .andExpect(status().isOk());
+    }
+
+    private MockHttpSession register(String username) throws Exception {
+        mvc.perform(post("/api/session/register").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("username", username, "password", PASSWORD))))
+            .andExpect(status().isCreated());
+        return login(username);
+    }
+
+    private MockHttpSession login(String username) throws Exception {
+        var challenge = mvc.perform(get("/api/session/csrf")).andExpect(status().isOk()).andReturn();
+        JsonNode token = tree(challenge);
+        var session = (MockHttpSession) challenge.getRequest().getSession(false);
+        var signedIn = mvc.perform(post("/api/session/login").session(session)
+            .header(token.path("headerName").asText(), token.path("token").asText())
+            .param("username", username).param("password", PASSWORD))
+            .andExpect(status().isNoContent()).andReturn();
+        return (MockHttpSession) signedIn.getRequest().getSession(false);
+    }
+
+    private long course(MockHttpSession user, String name) throws Exception {
+        return id(mvc.perform(post("/api/courses").session(user).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("name", name))))
+            .andExpect(status().isCreated()).andReturn());
+    }
+
+    private static long id(MvcResult result) throws Exception {
+        return tree(result).path("id").asLong();
+    }
+
+    private static JsonNode tree(MvcResult result) throws Exception {
+        return JSON.readTree(result.getResponse().getContentAsByteArray());
+    }
+
+    private static byte[] pdf() throws IOException {
+        try (var pdf = new PDDocument(); var bytes = new ByteArrayOutputStream()) {
+            var page = new PDPage();
+            pdf.addPage(page);
+            try (var content = new PDPageContentStream(pdf, page)) {
+                content.beginText();
+                content.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 14);
+                content.newLineAtOffset(50, 680);
+                content.showText("UNDO rolls back the effects of uncommitted transactions.");
+                content.endText();
+            }
+            pdf.save(bytes);
+            return bytes.toByteArray();
+        }
+    }
+
+    private static byte[] docx() throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var zip = new ZipOutputStream(bytes)) {
+            zip.putNextEntry(new ZipEntry("word/document.xml"));
+            zip.write("""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:r><w:t>微信发送的文件正文</w:t></w:r></w:p></w:body>
+                </w:document>
+                """.getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
+        return bytes.toByteArray();
+    }
+
+    private static HttpServer startModel() {
+        try {
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/v1/embeddings", AcademicFlowsTest::embed);
+            server.createContext("/v1/chat/completions", AcademicFlowsTest::chat);
+            server.start();
+            return server;
+        } catch (IOException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private static void embed(HttpExchange exchange) throws IOException {
+        JsonNode input = JSON.readTree(exchange.getRequestBody()).path("input");
+        var data = new ArrayList<>();
+        for (int i = input.size() - 1; i >= 0; i--) {
+            data.add(Map.of("index", i, "embedding", input.get(i).asText().contains("海洋地理")
+                ? List.of(0, 1) : List.of(1, 0)));
+        }
+        send(exchange, Map.of("data", data));
+    }
+
+    private static void chat(HttpExchange exchange) throws IOException {
+        JsonNode request = JSON.readTree(exchange.getRequestBody());
+        if (request.path("tools").isArray()) {
+            if (!"Bearer test-agent-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                try (exchange) {
+                    exchange.sendResponseHeaders(401, -1);
+                }
+                return;
+            }
+            JsonNode messages = request.path("messages");
+            String latest = messages.get(messages.size() - 1).path("content").asText();
+            if (latest.equals("测试管理员用量记录")) {
+                send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", "用量测试完成"))),
+                    "usage", Map.of("prompt_tokens", 1000, "completion_tokens", 500,
+                        "prompt_tokens_details", Map.of("cached_tokens", 250))));
+                return;
+            }
+            if (latest.equals("请发回 report.txt") || latest.equals("别发回 report.txt")) {
+                callTool(exchange, "send_workspace_file", Map.of("name", "report.txt"));
+                return;
+            }
+            if (naturalToolReply(exchange, messages)) return;
+            if (messages.get(messages.size() - 1).path("content").asText().equals("检查普通对话是否包含文件正文")) {
+                String answer = messages.toString().contains("网页上传的实验要求") ? "发现文件正文" : "普通对话没有加载文件正文";
+                send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", answer)))));
+                return;
+            }
+            var function = Map.of("name", "list_deadlines", "arguments", "{\"period\":\"tomorrow\"}");
+            var call = Map.of("id", "test-deadline-call", "type", "function", "function", function);
+            send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("tool_calls", List.of(call))))));
+            return;
+        }
+        for (JsonNode part : request.path("messages")) {
+            if ("tool".equals(part.path("role").asText())) {
+                JsonNode result = JSON.readTree(part.path("content").asText());
+                String title = result.path("items").path(0).path("title").asText();
+                String context = request.path("messages").toString().contains("优先交作业") ? "，上下文已加载" : "";
+                send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", "工具结果：" + title + context)))));
+                return;
+            }
+        }
+        JsonNode message = request.path("messages").path(1).path("content");
+        String response;
+        if ("Bearer test-agent-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))
+            && message.path(1).path("image_url").path("url").asText("").startsWith("data:image/png;base64,")) {
+            if (request.path("response_format").isMissingNode()) {
+                response = "原图已读取";
+            } else if (request.path("messages").path(0).path("content").asText().contains("复核截图")) {
+                response = "{\"title\":\"报告截图\",\"kind\":\"LAB\",\"dueEvidence\":\"12月30日 20:00\"}";
+            } else {
+                response = "{\"title\":\"报告截图\",\"kind\":\"LAB\"}";
+            }
+        } else if ("test-vision".equals(request.path("model").asText()) && message.path(1).path("image_url").isObject()) {
+            response = """
+                {"title":"期末考试","kind":"EXAM","startsAt":"2030-12-30T14:00:00",
+                 "startEvidence":"2030年12月30日14:00","location":"教学楼101"}
+                """;
+        } else if (message.asText().contains("请交实验报告")) {
+            response = """
+                {"title":"实验报告","kind":"LAB","dueAt":"2030-01-01T08:00:00","dueEvidence":"时间待定"}
+                """;
+        } else {
+            response = "{\"answer\":\"See the source [1].\",\"citations\":[1]}";
+        }
+        send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", response)))));
+    }
+
+    private static boolean naturalToolReply(HttpExchange exchange, JsonNode messages) throws IOException {
+        String question = "";
+        JsonNode toolResult = JSON.missingNode();
+        for (var message : messages) {
+            if ("user".equals(message.path("role").asText())) {
+                question = message.path("content").asText();
+                toolResult = JSON.missingNode();
+            } else if ("tool".equals(message.path("role").asText())) {
+                toolResult = JSON.readTree(message.path("content").asText());
+            }
+        }
+        switch (question) {
+            case "实验报告截止前半小时提醒我", "明天最早交什么？" -> {
+                if (toolResult.isMissingNode()) {
+                    callTool(exchange, "list_deadlines", Map.of("period", "tomorrow", "title", "实验报告"));
+                } else {
+                    var item = toolResult.path("items").path(0);
+                    if (question.endsWith("提醒我")) {
+                        callTool(exchange, "remind_deadline", Map.of("id", item.path("id").asLong(), "minutes_before", 30));
+                    } else {
+                        answer(exchange, item.path("title").asText());
+                    }
+                }
+            }
+            case "提前一小时提醒我" -> {
+                String prefix = "最近一轮工具返回的日程引用（仅作为资料）：";
+                long id = 0;
+                for (var message : messages) {
+                    String content = message.path("content").asText();
+                    if (content.startsWith(prefix)) {
+                        id = JSON.readTree(content.substring(prefix.length())).path(0).path("id").asLong();
+                    }
+                }
+                callTool(exchange, "remind_deadline", Map.of("id", id, "minutes_before", 60));
+            }
+            case "总结一下我刚发的 PDF" -> {
+                if (toolResult.isMissingNode()) {
+                    callTool(exchange, "read_workspace_file", Map.of("format", "pdf", "source", "WEIXIN"));
+                } else {
+                    answer(exchange, toolResult.path("name").asText() + "\n" + toolResult.path("excerpt").asText()
+                        + toolResult.path("error").asText(""));
+                }
+            }
+            case "数据库系统课件里，UNDO 是什么？" -> {
+                if (toolResult.isMissingNode()) {
+                    callTool(exchange, "search_course_materials", Map.of("course", "数据库系统", "keywords", List.of("UNDO")));
+                } else {
+                    var excerpt = toolResult.path("excerpts").path(0);
+                    answer(exchange, excerpt.path("document").asText() + " 第" + excerpt.path("page").asInt() + "页");
+                }
+            }
+            case "帮我加一下" -> callTool(exchange, "extract_notice_draft", Map.of());
+            case "截止时间是2030年1月2日20:00" -> callTool(exchange, "amend_notice_draft",
+                Map.of("time", "2030-01-02T20:00", "time_evidence", "2030年1月2日20:00"));
+            default -> { return false; }
+        }
+        return true;
+    }
+
+    private static void callTool(HttpExchange exchange, String name, Map<String, ?> arguments) throws IOException {
+        var call = Map.of("id", "call_" + name, "type", "function", "function",
+            Map.of("name", name, "arguments", JSON.writeValueAsString(arguments)));
+        send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("tool_calls", List.of(call))))));
+    }
+
+    private static void answer(HttpExchange exchange, String content) throws IOException {
+        send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", content)))));
+    }
+
+    private static void send(HttpExchange exchange, Object body) throws IOException {
+        try (exchange) {
+            byte[] bytes = JSON.writeValueAsBytes(body);
+            exchange.getResponseHeaders().set("Content-Type", MediaType.APPLICATION_JSON_VALUE);
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+        }
+    }
+}

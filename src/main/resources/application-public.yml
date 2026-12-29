@@ -1,0 +1,8 @@
+server:
+  forward-headers-strategy: framework
+  tomcat:
+    redirect-context-root: false
+  servlet:
+    session:
+      cookie:
+        secure: true
