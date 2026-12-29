@@ -14,6 +14,8 @@ import edu.academic.workspace.agent.AcademicAgent;
 import edu.academic.workspace.agent.WeixinReminders;
 import edu.academic.workspace.agent.WorkspaceFiles;
 import edu.academic.workspace.identity.Accounts;
+import edu.academic.workspace.infrastructure.ai.AgentModels;
+import edu.academic.workspace.infrastructure.ai.AgentModelTestEndpoint;
 import edu.academic.workspace.weixin.WeixinAccounts;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -50,6 +52,7 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -69,12 +72,15 @@ class AcademicFlowsTest {
     @Autowired Accounts accounts;
     @Autowired WeixinAccounts weixin;
     @Autowired PasswordEncoder passwordEncoder;
+    @MockitoSpyBean AgentModels agentModels;
 
     @DynamicPropertySource
     static void models(DynamicPropertyRegistry registry) {
         registry.add("academic.ai.base-url", () -> "http://127.0.0.1:" + MODEL.getAddress().getPort() + "/v1");
         registry.add("academic.ai.api-key", () -> "test-key");
         registry.add("academic.ai.agent-api-key", () -> "test-agent-key");
+        registry.add("academic.ai.embedding-base-url", () -> "http://127.0.0.1:" + MODEL.getAddress().getPort() + "/vector-v1");
+        registry.add("academic.ai.embedding-api-key", () -> "test-embedding-key");
         registry.add("academic.ai.vision-model", () -> "test-vision");
         registry.add("academic.admin.username", () -> "admin_owner");
         registry.add("academic.admin.ai-rates", () -> "{\"127.0.0.1/gpt-4o-mini\":{\"currency\":\"USD\",\"input\":2,\"output\":4,\"cachedInput\":1}}");
@@ -197,8 +203,27 @@ class AcademicFlowsTest {
             .content("{\"consent\":false}")).andExpect(status().isBadRequest());
         index(owner, doc, "READY");
         ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.sufficient").value(true))
+            .andExpect(jsonPath("$.answer").value("platform answer [1]"))
             .andExpect(jsonPath("$.citations[0].documentName").value("recovery.pdf"))
             .andExpect(jsonPath("$.citations[0].page").value(1));
+        String modelPath = "/api/agent/weixin/model";
+        mvc.perform(put(modelPath).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"provider\":\"PICPI\",\"model\":\"personal-chat\",\"visionModel\":\"personal-vision\",\"apiKey\":\"personal-test-key\"}"))
+            .andExpect(status().isNoContent());
+        AgentModelTestEndpoint.route(agentModels, accounts.loadUserByUsername("knowledge_owner").id(),
+            URI.create("http://127.0.0.1:" + MODEL.getAddress().getPort() + "/personal-v1"));
+        mvc.perform(get("/api/ai/knowledge").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.embedding.available").value(true))
+            .andExpect(jsonPath("$.answer.provider").value("api.picpi.top"))
+            .andExpect(jsonPath("$.answer.model").value("personal-chat"));
+        mvc.perform(get("/api/ai/knowledge").session(other)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.answer.model").value("gpt-4o-mini"));
+        mvc.perform(post(base + "/ask").session(other).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"question\":\"What is UNDO?\",\"consent\":true}")).andExpect(status().isNotFound());
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.answer").value("personal answer [1]"))
+            .andExpect(jsonPath("$.citations[0].page").value(1));
+        mvc.perform(put(modelPath + "/platform").session(owner).with(csrf())).andExpect(status().isNoContent());
+        ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.answer").value("platform answer [1]"));
         ask(owner, base, "海洋地理").andExpect(jsonPath("$.sufficient").value(false));
         ask(owner, "/api/courses/" + secondCourse + "/knowledge", "What is UNDO?")
             .andExpect(jsonPath("$.sufficient").value(false));
@@ -548,8 +573,9 @@ class AcademicFlowsTest {
     private static HttpServer startModel() {
         try {
             var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-            server.createContext("/v1/embeddings", AcademicFlowsTest::embed);
+            server.createContext("/vector-v1/embeddings", AcademicFlowsTest::embed);
             server.createContext("/v1/chat/completions", AcademicFlowsTest::chat);
+            server.createContext("/personal-v1/chat/completions", AcademicFlowsTest::chat);
             server.start();
             return server;
         } catch (IOException ex) {
@@ -558,6 +584,12 @@ class AcademicFlowsTest {
     }
 
     private static void embed(HttpExchange exchange) throws IOException {
+        if (!"Bearer test-embedding-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+            try (exchange) {
+                exchange.sendResponseHeaders(401, -1);
+            }
+            return;
+        }
         JsonNode input = JSON.readTree(exchange.getRequestBody()).path("input");
         var data = new ArrayList<>();
         for (int i = input.size() - 1; i >= 0; i--) {
@@ -610,7 +642,20 @@ class AcademicFlowsTest {
         }
         JsonNode message = request.path("messages").path(1).path("content");
         String response;
-        if ("Bearer test-agent-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))
+        if (message.asText().contains("\"sources\"")) {
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            boolean personal = "/personal-v1/chat/completions".equals(exchange.getRequestURI().getPath())
+                && "Bearer personal-test-key".equals(auth) && "personal-chat".equals(request.path("model").asText());
+            boolean platform = "/v1/chat/completions".equals(exchange.getRequestURI().getPath())
+                && "Bearer test-agent-key".equals(auth) && "gpt-4o-mini".equals(request.path("model").asText());
+            if (!personal && !platform) {
+                try (exchange) {
+                    exchange.sendResponseHeaders(401, -1);
+                }
+                return;
+            }
+            response = "{\"answer\":\"" + (personal ? "personal" : "platform") + " answer [1]\",\"citations\":[1]}";
+        } else if ("Bearer test-agent-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))
             && message.path(1).path("image_url").path("url").asText("").startsWith("data:image/png;base64,")) {
             if (request.path("response_format").isMissingNode()) {
                 response = "原图已读取";

@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -37,7 +38,10 @@ class KnowledgeAnswers {
         if (!consent) {
             throw ApiException.badRequest("请确认同意将问题和相关片段发送至 AI 服务。");
         }
-        ai.requireAvailable();
+        ai.requireEmbeddingAvailable();
+        if (!ai.agentAvailable(userId)) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "请在「微信 Agent」配置用于课程答疑的对话模型。");
+        }
         String profile = ai.embeddingProfile();
         if (!documents.ready(userId, courseId, profile)) {
             return new Answer(false, "该课程没有可用索引。请先建立索引，或在更换向量模型后重新索引。", List.of());
@@ -51,7 +55,8 @@ class KnowledgeAnswers {
         for (int i = 0; i < hits.size(); i++) {
             evidence.add(Map.of("number", i + 1, "text", hits.get(i).text()));
         }
-        JsonNode result = ai.chatJson(userId, PROMPT, ai.asJson(Map.of("question", question.strip(), "sources", evidence)), false);
+        JsonNode result = ai.agentAnswerJson(userId, PROMPT,
+            ai.asJson(Map.of("question", question.strip(), "sources", evidence)));
         String answer = result.path("answer").asText("").strip();
         var selected = new LinkedHashSet<Integer>();
         for (JsonNode id : result.path("citations")) {

@@ -44,7 +44,7 @@ class DocumentIndexing {
         if (!consent) {
             throw ApiException.badRequest("请确认同意将文档文本发送至向量服务。");
         }
-        ai.requireAvailable();
+        ai.requireEmbeddingAvailable();
         var requested = documents.claim(userId, courseId, documentId);
         if (requested.isPresent()) {
             Documents.Work work = requested.get();

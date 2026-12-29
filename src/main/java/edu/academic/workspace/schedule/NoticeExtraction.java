@@ -74,7 +74,7 @@ public class NoticeExtraction {
             """;
         int year = clock.instant().atZone(accounts.zone(userId)).getYear();
         if (reread) instructions += "\n复核截图中与截止时间相关的表格列或小字。优先逐字抄出同一行的时间原文。";
-        var result = ai.agentChatJson(userId, instructions.formatted(year), imageContent(bytes));
+        var result = ai.agentVisionJson(userId, instructions.formatted(year), imageContent(bytes));
         return draft(result, null, year);
     }
 

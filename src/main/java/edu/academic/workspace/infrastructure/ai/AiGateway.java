@@ -22,10 +22,12 @@ import org.springframework.web.client.RestClientResponseException;
 @Component
 public class AiGateway {
     public record Availability(boolean available, String provider) {}
+    public record AnswerAvailability(boolean available, String provider, String model) {}
 
     private final AiSettings settings;
     private final ObjectMapper json;
     private final RestClient client;
+    private final RestClient embeddingClient;
     private final RestClient agentClient;
     private final AgentModels agentModels;
     private final AiUsage usage;
@@ -40,6 +42,7 @@ public class AiGateway {
         factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(35));
         this.client = client(factory, baseUrl(), settings.apiKey());
+        this.embeddingClient = client(factory, embeddingBaseUrl(), settings.embeddingApiKey());
         this.agentClient = client(factory, settings.agentBaseUrl().toString().replaceFirst("/+$", ""), settings.agentApiKey());
     }
 
@@ -60,7 +63,24 @@ public class AiGateway {
     }
 
     public boolean agentAvailable(long userId) {
-        return agentModels.view(userId).filter(AgentModels.View::enabled).isPresent() || !settings.agentApiKey().isBlank();
+        return answerAvailability(userId).available();
+    }
+
+    public AnswerAvailability answerAvailability(long userId) {
+        return agentModels.view(userId).filter(AgentModels.View::enabled)
+            .map(model -> new AnswerAvailability(true, model.provider().url.getAuthority(), model.model()))
+            .orElseGet(() -> new AnswerAvailability(!settings.agentApiKey().isBlank(),
+                settings.agentBaseUrl().getAuthority(), settings.agentChatModel()));
+    }
+
+    public Availability embeddingAvailability() {
+        return new Availability(!settings.embeddingApiKey().isBlank(), settings.embeddingBaseUrl().getAuthority());
+    }
+
+    public void requireEmbeddingAvailable() {
+        if (settings.embeddingApiKey().isBlank()) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "课程知识库的向量服务尚未配置。");
+        }
     }
 
     public void requireAvailable() {
@@ -70,7 +90,7 @@ public class AiGateway {
     }
 
     public String embeddingProfile() {
-        return baseUrl() + "|" + settings.embeddingModel();
+        return embeddingBaseUrl() + "|" + settings.embeddingModel();
     }
 
     public double minimumSimilarity() {
@@ -87,9 +107,17 @@ public class AiGateway {
         return jsonAnswer(post(userId, "/chat/completions", body));
     }
 
-    public JsonNode agentChatJson(long userId, String instructions, Object content) {
+    public JsonNode agentAnswerJson(long userId, String instructions, Object content) {
+        return agentJson(userId, instructions, content, false);
+    }
+
+    public JsonNode agentVisionJson(long userId, String instructions, Object content) {
+        return agentJson(userId, instructions, content, true);
+    }
+
+    private JsonNode agentJson(long userId, String instructions, Object content, boolean vision) {
         var model = agentModel(userId);
-        var body = agentBody(model, model.vision(), List.of(Map.of("role", "system", "content", instructions),
+        var body = agentBody(model, vision ? model.vision() : model.chat(), List.of(Map.of("role", "system", "content", instructions),
             Map.of("role", "user", "content", content)));
         body.put("response_format", Map.of("type", "json_object"));
         return jsonAnswer(post(userId, model.client(), model.host(), model.ownKey(), "/chat/completions", body));
@@ -158,7 +186,9 @@ public class AiGateway {
     }
 
     public List<float[]> embed(long userId, List<String> input) {
-        JsonNode data = post(userId, "/embeddings", Map.of("model", settings.embeddingModel(), "input", input)).path("data");
+        requireEmbeddingAvailable();
+        JsonNode data = post(userId, embeddingClient, settings.embeddingBaseUrl().getHost(), false,
+            "/embeddings", Map.of("model", settings.embeddingModel(), "input", input)).path("data");
         if (!data.isArray() || data.size() != input.size()) {
             throw invalidResponse();
         }
@@ -234,6 +264,10 @@ public class AiGateway {
 
     private String baseUrl() {
         return settings.baseUrl().toString().replaceFirst("/+$", "");
+    }
+
+    private String embeddingBaseUrl() {
+        return settings.embeddingBaseUrl().toString().replaceFirst("/+$", "");
     }
 
     private static ApiException invalidResponse() {

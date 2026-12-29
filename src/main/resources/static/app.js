@@ -925,7 +925,8 @@ function answerMarkup(answer, base) {
 }
 
 async function knowledgePage(epoch) {
-  const [courses, ai] = await Promise.all([api("/api/courses"), api("/api/ai")]);
+  const [courses, { embedding, answer }] = await Promise.all([api("/api/courses"), api("/api/ai/knowledge")]);
+  const canAsk = embedding.available && answer.available;
   if (epoch !== state.epoch) return;
   const course = courses.find(entry => entry.id === state.knowledgeCourse) ?? courses[0];
   state.knowledgeCourse = course?.id ?? null;
@@ -948,12 +949,14 @@ async function knowledgePage(epoch) {
       <section class="panel ask-panel">
         <div class="panel-head"><h2>资料答疑</h2></div>
         <form class="panel-body form-stack" id="ask-form">
-          ${ai.available ? "" : '<p class="notice">AI 服务尚未配置。资料仍可上传、替换和下载。</p>'}
+          ${embedding.available ? "" : '<p class="notice">课程知识库的向量服务尚未配置。</p>'}
+          ${answer.available ? `<p class="hint">答疑模型 ${h(answer.model)}</p>` :
+            '<p class="notice">请在 <a href="#agent">微信 Agent</a> 配置对话模型。</p>'}
           <label>课程问题<textarea name="question" required maxlength="2000" rows="4"
             placeholder="例如，UNDO 和 REDO 有什么区别？"></textarea></label>
-          ${ai.available ? `<label class="check"><input type="checkbox" name="consent" required>
-            同意将问题及相关检索片段发送至 ${h(ai.provider)}。</label>` : ""}
-          <div class="actions"><button class="primary" ${ai.available ? "" : "disabled"}>查找资料并回答</button></div>
+          ${canAsk ? `<label class="check"><input type="checkbox" name="consent" required>
+            同意将问题发送至 ${h(embedding.provider)} 检索，并将问题和相关片段发送至 ${h(answer.provider)} 回答。</label>` : ""}
+          <div class="actions"><button class="primary" ${canAsk ? "" : "disabled"}>查找资料并回答</button></div>
         </form>
         <div id="answer" class="answer" aria-live="polite"></div>
       </section>
@@ -988,8 +991,8 @@ async function knowledgePage(epoch) {
     const document = documents.find(entry => entry.id === id);
     try {
       switch (button.dataset.action) {
-        case "upload-file": fileEditor(base, null, ai, refresh); break;
-        case "replace-file": fileEditor(base, document, ai, refresh); break;
+        case "upload-file": fileEditor(base, null, embedding, refresh); break;
+        case "replace-file": fileEditor(base, document, embedding, refresh); break;
         case "delete-file":
           if (confirm(`删除「${document.name}」及其索引？`)) {
             await jsonWrite("DELETE", `${base}/documents/${id}`);
@@ -998,9 +1001,9 @@ async function knowledgePage(epoch) {
           }
           break;
         case "index-file":
-          if (!ai.available) {
-            notify("AI 服务尚未配置。");
-          } else if (confirm(`将「${document.name}」解析后的文本发送至 ${ai.provider} 建立索引？`)) {
+          if (!embedding.available) {
+            notify("课程知识库的向量服务尚未配置。");
+          } else if (confirm(`将「${document.name}」解析后的文本发送至 ${embedding.provider} 建立索引？`)) {
             button.disabled = true;
             await jsonWrite("POST", `${base}/documents/${id}/index`, { consent: true });
             await refresh();
@@ -1035,13 +1038,13 @@ async function knowledgePage(epoch) {
   queuePoll();
 }
 
-function fileEditor(base, document, ai, refresh) {
+function fileEditor(base, document, embedding, refresh) {
   modal(document ? "替换课程资料" : "上传课程资料", `
     ${document ? `<p class="notice">替换「${h(document.name)}」会清理旧索引。</p>` : ""}
     <label>文档<input type="file" name="file" accept=".pdf,.txt,.md,.markdown" required></label>
     <p class="hint">支持文本型 PDF 和 UTF-8 TXT、Markdown。单个文件最大 100 MB。</p>
-    ${ai.available ? `<label class="check"><input type="checkbox" name="indexNow">
-      上传后建立索引，同意将解析后的文档文本发送至 ${h(ai.provider)}。</label>` : ""}`, async data => {
+    ${embedding.available ? `<label class="check"><input type="checkbox" name="indexNow">
+      上传后建立索引，同意将解析后的文档文本发送至 ${h(embedding.provider)}。</label>` : ""}`, async data => {
     if (data.get("file")?.size > 100 * 1024 ** 2) throw new Error("课程资料单个文件最大 100 MB。");
     const indexNow = data.has("indexNow");
     data.delete("indexNow");
