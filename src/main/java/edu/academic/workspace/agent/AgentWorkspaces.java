@@ -18,14 +18,25 @@ import org.springframework.transaction.annotation.Transactional;
 class AgentWorkspaces {
     record Workspace(long userId, String sender, UUID threadId, boolean modelConsent, UUID accountKey) {}
     record Note(String text, Instant createdAt) {}
-    record Turn(String question, String answer, String tool, Instant createdAt, @JsonIgnore String toolContext) {}
-    record Result(String answer, String tool, String note, boolean openThread, String toolContext) {
+    enum ToolStatus { SUCCESS, NO_RESULT, FAILED, SKIPPED, LEGACY }
+    record ToolRun(String name, ToolStatus status, String detail) {}
+    record Turn(String question, String answer, String tool, Instant createdAt,
+                @JsonIgnore String toolContext, @JsonIgnore String toolTrace) {}
+    record Result(String answer, String tool, String note, boolean openThread, String toolContext, List<ToolRun> runs) {
         Result(String answer, String tool) {
             this(answer, tool, null, false);
         }
 
         Result(String answer, String tool, String note, boolean openThread) {
             this(answer, tool, note, openThread, null);
+        }
+
+        Result(String answer, String tool, String note, boolean openThread, String toolContext) {
+            this(answer, tool, note, openThread, toolContext, List.of());
+        }
+
+        Result withRuns(List<ToolRun> trace) {
+            return new Result(answer, tool, note, openThread, toolContext, List.copyOf(trace));
         }
     }
 
@@ -66,11 +77,11 @@ class AgentWorkspaces {
 
     List<Turn> history(Workspace workspace, int limit) {
         return db.sql("""
-            SELECT user_text, assistant_text, tool_name, created_at, tool_context FROM agent_turn
+            SELECT user_text, assistant_text, tool_name, created_at, tool_context, tool_trace FROM agent_turn
             WHERE user_id = ? AND thread_id = ? ORDER BY id DESC LIMIT ?
             """).params(workspace.userId(), workspace.threadId(), limit).query((rs, row) -> new Turn(
                 rs.getString(1), rs.getString(2), rs.getString(3), rs.getObject(4, OffsetDateTime.class).toInstant(),
-                rs.getString(5))).list();
+                rs.getString(5), rs.getString(6))).list();
     }
 
     Optional<String> previousAnswer(long userId, UUID eventId) {
@@ -79,7 +90,7 @@ class AgentWorkspaces {
     }
 
     @Transactional
-    String record(Workspace workspace, UUID eventId, String question, Result result) {
+    String record(Workspace workspace, UUID eventId, String question, Result result, String toolTrace) {
         db.sql("SELECT user_id FROM agent_workspace WHERE user_id = ? FOR UPDATE")
             .param(workspace.userId()).query(Long.class).single();
         var current = find(workspace.userId()).orElseThrow();
@@ -91,10 +102,10 @@ class AgentWorkspaces {
             return previous.get();
         }
         db.sql("""
-            INSERT INTO agent_turn(user_id, thread_id, event_id, user_text, assistant_text, tool_name, created_at, tool_context)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO agent_turn(user_id, thread_id, event_id, user_text, assistant_text, tool_name, created_at, tool_context, tool_trace)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """).params(workspace.userId(), workspace.threadId(), eventId, question, result.answer(), result.tool(), now(),
-                result.toolContext()).update();
+                result.toolContext(), toolTrace).update();
         if (result.note() != null) {
             db.sql("INSERT INTO agent_note(user_id, note_text, created_at) VALUES (?, ?, ?)")
                 .params(workspace.userId(), result.note(), now()).update();

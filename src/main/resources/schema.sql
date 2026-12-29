@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS agent_turn (
 );
 CREATE INDEX IF NOT EXISTS agent_turn_thread ON agent_turn(user_id, thread_id, id);
 ALTER TABLE agent_turn ADD COLUMN IF NOT EXISTS tool_context CLOB;
+ALTER TABLE agent_turn ADD COLUMN IF NOT EXISTS tool_trace CLOB;
 
 CREATE TABLE IF NOT EXISTS course_chat (
     course_id BIGINT PRIMARY KEY REFERENCES course(id) ON DELETE CASCADE,

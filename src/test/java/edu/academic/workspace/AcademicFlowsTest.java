@@ -500,6 +500,11 @@ class AcademicFlowsTest {
         assertThat(citation.path("text").asText()).contains("UNDO rolls back");
         assertThat(talk(connection, UUID.randomUUID(), SHARED_COURSE_QUESTION))
             .contains(web.path("answer").asText(), "[1] 课程甲.pdf · 第1页").doesNotContain("课程乙.md", "Peer notes");
+        assertThat(talk(connection, UUID.randomUUID(), "你刚才调用了什么工具？"))
+            .contains("search_course_materials", "成功", "课程甲.pdf · 第1页");
+        assertThat(talk(connection, UUID.randomUUID(), "那你怎么知道我的教材的？")).isEqualTo("上次引用课程甲.pdf 第1页");
+        assertThat(talk(otherConnection, UUID.randomUUID(), "你刚才调用了什么工具？"))
+            .contains("没有工具调用记录").doesNotContain("课程甲.pdf");
         assertThat(SHARED_COURSE_EVIDENCE).hasSize(2);
         var requests = SHARED_COURSE_EVIDENCE.iterator();
         assertThat(requests.next()).isEqualTo(requests.next());
@@ -519,6 +524,29 @@ class AcademicFlowsTest {
             .content(JSON.writeValueAsString(Map.of("question", COURSE_PROVIDER_ERROR, "consent", true))))
             .andExpect(status().isBadGateway()).andReturn());
         assertThat(talk(connection, UUID.randomUUID(), COURSE_PROVIDER_ERROR)).isEqualTo(failed.path("message").asText());
+        assertThat(talk(connection, UUID.randomUUID(), "你刚才调用了什么工具？")).contains("search_course_materials", "失败");
+        UUID legacyEvent = UUID.randomUUID();
+        talk(connection, legacyEvent, SHARED_COURSE_QUESTION);
+        db.sql("UPDATE agent_turn SET tool_trace = NULL WHERE user_id = ? AND event_id = ?")
+            .params(connection.userId(), legacyEvent).update();
+        assertThat(talk(connection, UUID.randomUUID(), "你刚才调用了什么工具？"))
+            .contains("旧记录", "课程甲.pdf · 第1页");
+        talk(connection, UUID.randomUUID(), "新对话");
+        assertThat(talk(connection, UUID.randomUUID(), "你刚才调用了什么工具？")).contains("没有工具调用记录");
+    }
+
+    @Test
+    void weixinKeepsMultipleToolOutcomesWithoutReplayingFileText() throws Exception {
+        var user = register("tool_trace_owner");
+        var connection = bindWeixin(user, "tool-trace-weixin");
+        grantAgentConsent(user);
+        workspaceFiles.store(connection.userId(), UUID.randomUUID(), "trace.txt",
+            "private-body-for-tool-test".getBytes(StandardCharsets.UTF_8), WorkspaceFiles.Source.WEB);
+        talk(connection, UUID.randomUUID(), "连续调用两个文件工具");
+        assertThat(talk(connection, UUID.randomUUID(), "你刚才调用了什么工具？"))
+            .contains("read_workspace_file：成功", "trace.txt", "read_workspace_file：失败")
+            .doesNotContain("private-body-for-tool-test");
+        assertThat(talk(connection, UUID.randomUUID(), "检查工具摘要是否泄漏文件正文")).isEqualTo("只收到工具摘要");
     }
 
     @Test
@@ -854,6 +882,28 @@ class AcademicFlowsTest {
             }
         }
         switch (question) {
+            case "那你怎么知道我的教材的？" -> {
+                boolean cited = false;
+                for (var item : messages) {
+                    String content = item.path("content").asText("");
+                    if (content.startsWith("服务记录的工具调用") && content.contains("课程甲.pdf · 第1页")
+                        && !content.contains("UNDO rolls back")) cited = true;
+                }
+                answer(exchange, cited ? "上次引用课程甲.pdf 第1页" : "缺少课程工具记录");
+            }
+            case "连续调用两个文件工具" -> {
+                if (toolResult.isMissingNode()) {
+                    var success = Map.of("id", "trace-success", "type", "function",
+                        "function", Map.of("name", "read_workspace_file", "arguments", "{\"name\":\"trace.txt\"}"));
+                    var failure = Map.of("id", "trace-failure", "type", "function",
+                        "function", Map.of("name", "read_workspace_file", "arguments", "{\"name\":\"missing.txt\"}"));
+                    send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("tool_calls", List.of(success, failure))))));
+                } else {
+                    answer(exchange, "private-body-for-tool-test");
+                }
+            }
+            case "检查工具摘要是否泄漏文件正文" ->
+                answer(exchange, messages.toString().contains("private-body-for-tool-test") ? "发现文件正文" : "只收到工具摘要");
             case "实验报告截止前半小时提醒我", "明天最早交什么？" -> {
                 if (toolResult.isMissingNode()) {
                     callTool(exchange, "list_deadlines", Map.of("period", "tomorrow", "title", "实验报告"));
