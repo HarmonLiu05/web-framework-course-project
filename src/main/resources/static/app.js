@@ -17,31 +17,73 @@ function h(value) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
 }
 
+const markdownAssets = $("script[data-markdown-assets]")?.dataset.markdownAssets ?? "/vendor/markdown/";
+const markdownScripts = {
+  markdownit: "markdown-it-15.2.2.min.js",
+  katex: "katex-0.19.4.min.js",
+  texmath: "texmath-1.0.0.js"
+};
 let markdownRenderer;
+let markdownLoading;
+
+function createMarkdownRenderer() {
+  const renderer = globalThis.markdownit({ html: false, breaks: true }).disable("image");
+  const validateLink = renderer.validateLink;
+  renderer.validateLink = url => !/^data:/i.test(url) && validateLink(url);
+  renderer.use(globalThis.texmath, { delimiters: ["brackets", "dollars"], engine: globalThis.katex });
+  for (const name of ["math_inline", "math_inline_double", "math_block", "math_block_eqno"]) {
+    const block = name !== "math_inline";
+    renderer.renderer.rules[name] = (tokens, index) => {
+      const token = tokens[index];
+      try {
+        const math = globalThis.katex.renderToString(token.content, {
+          output: "mathml", displayMode: block, trust: false, maxSize: 12, maxExpand: 500
+        });
+        return block ? `<div class="markdown-math">${math}</div>` : math;
+      } catch {
+        return `<code>${h(token.content)}</code>`;
+      }
+    };
+  }
+  return renderer;
+}
+
+function loadMarkdownScript(file) {
+  return new Promise(resolve => {
+    const script = document.createElement("script");
+    script.src = markdownAssets + file;
+    script.onload = script.onerror = () => {
+      script.remove();
+      resolve();
+    };
+    document.head.append(script);
+  });
+}
+
+function loadMarkdownRenderer() {
+  if (markdownLoading) return;
+  const missing = Object.keys(markdownScripts).filter(name => !globalThis[name]);
+  markdownLoading = Promise.all(missing.map(name => loadMarkdownScript(markdownScripts[name])))
+    .then(() => {
+      if (!Object.keys(markdownScripts).every(name => globalThis[name])) return;
+      markdownRenderer = createMarkdownRenderer();
+      // Upgrade content in place so an active chat keeps its draft and controls.
+      document.querySelectorAll("[data-markdown-pending]").forEach(element => {
+        element.innerHTML = markdownRenderer.render(element.textContent);
+        element.className = "markdown-content";
+        element.removeAttribute("data-markdown-pending");
+      });
+    })
+    .catch(failure => console.warn("Markdown renderer failed to initialize", failure))
+    .finally(() => { markdownLoading = null; });
+}
+
 function renderMarkdown(value) {
   const text = String(value ?? "");
-  if (!globalThis.markdownit || !globalThis.texmath || !globalThis.katex) {
-    return `<div class="answer-body">${h(text)}</div>`;
-  }
+  if (!text) return "";
   if (!markdownRenderer) {
-    markdownRenderer = globalThis.markdownit({ html: false, breaks: true }).disable("image");
-    const validateLink = markdownRenderer.validateLink;
-    markdownRenderer.validateLink = url => !/^data:/i.test(url) && validateLink(url);
-    markdownRenderer.use(globalThis.texmath, { delimiters: ["brackets", "dollars"], engine: globalThis.katex });
-    for (const name of ["math_inline", "math_inline_double", "math_block", "math_block_eqno"]) {
-      const block = name !== "math_inline";
-      markdownRenderer.renderer.rules[name] = (tokens, index) => {
-        const token = tokens[index];
-        try {
-          const math = globalThis.katex.renderToString(token.content, {
-            output: "mathml", displayMode: block, trust: false, maxSize: 12, maxExpand: 500
-          });
-          return block ? `<div class="markdown-math">${math}</div>` : math;
-        } catch {
-          return `<code>${h(token.content)}</code>`;
-        }
-      };
-    }
+    loadMarkdownRenderer();
+    return `<div class="answer-body" data-markdown-pending>${h(text)}</div>`;
   }
   return `<div class="markdown-content">${markdownRenderer.render(text)}</div>`;
 }
