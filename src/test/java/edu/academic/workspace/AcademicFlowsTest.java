@@ -192,6 +192,47 @@ class AcademicFlowsTest {
     }
 
     @Test
+    void courseChatKeepsContextAndCitationsWithinAccountAndCourse() throws Exception {
+        var owner = register("course_chat_owner");
+        var peer = register("course_chat_peer");
+        String base = "/api/courses/" + course(owner, "聊天测试") + "/knowledge";
+        String chat = base + "/chat";
+        var greeting = chat(owner, chat, "你好", JSON.createObjectNode());
+        assertThat(greeting.path("turns").path(0).path("reply").path("answer").asText()).isEqualTo("你好，可以问我课件内容。");
+        var file = new MockMultipartFile("file", "事务.pdf", "application/pdf", pdf());
+        long document = id(mvc.perform(multipart(base + "/documents").file(file).session(owner).with(csrf()))
+            .andExpect(status().isCreated()).andReturn());
+        index(owner, base + "/documents/" + document, "READY");
+        var first = chat(owner, chat, "课件里的 UNDO 是什么？", greeting);
+        var example = chat(owner, chat, "再举个例子", first);
+        assertThat(example.path("turns").get(2).path("reply").path("citations").path(0).path("page").asInt()).isEqualTo(1);
+        var pages = chat(owner, chat, "哪一页", example);
+        assertThat(pages.path("turns").get(3).path("reply").path("citations").path(0).path("documentName").asText())
+            .isEqualTo("事务.pdf");
+        mvc.perform(get(chat).session(login("course_chat_owner"))).andExpect(status().isOk())
+            .andExpect(jsonPath("$.turns.length()").value(4));
+        mvc.perform(get(chat).session(peer)).andExpect(status().isNotFound());
+        mvc.perform(get("/api/courses/" + course(owner, "另一门课") + "/knowledge/chat").session(owner))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.turns.length()").value(0));
+        mvc.perform(post(chat + "/new").session(owner).with(csrf())).andExpect(status().isOk())
+            .andExpect(jsonPath("$.turns.length()").value(0));
+        mvc.perform(post(chat).session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("question", "旧对话", "threadId", pages.path("threadId").asText(),
+                "lastTurn", pages.path("turns").get(3).path("id").asLong(), "consent", true)))).andExpect(status().isConflict());
+    }
+
+    private JsonNode chat(MockHttpSession user, String path, String question, JsonNode current) throws Exception {
+        var body = JSON.createObjectNode();
+        body.put("question", question);
+        body.put("consent", true);
+        if (current.path("threadId").isTextual()) body.set("threadId", current.path("threadId"));
+        JsonNode turns = current.path("turns");
+        body.put("lastTurn", turns.isEmpty() ? 0 : turns.get(turns.size() - 1).path("id").asLong());
+        return tree(mvc.perform(post(path).session(user).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(body.toString())).andExpect(status().isOk()).andReturn());
+    }
+
+    @Test
     void pdfCitationsStayWithinTheirCourseAndReplacementInvalidatesOldIndex() throws Exception {
         MockHttpSession owner = register("knowledge_owner");
         MockHttpSession other = register("knowledge_other");
@@ -713,6 +754,21 @@ class AcademicFlowsTest {
             }
             JsonNode messages = request.path("messages");
             String latest = messages.get(messages.size() - 1).path("content").asText();
+            if (request.path("tools").toString().contains("search_course_knowledge")) {
+                switch (latest) {
+                    case "你好" -> answer(exchange, "你好，可以问我课件内容。");
+                    case "哪一页" -> callTool(exchange, "show_previous_sources", Map.of());
+                    case "再举个例子" -> {
+                        if (messages.toString().contains("课件里的 UNDO 是什么？")) {
+                            callTool(exchange, "search_course_knowledge", Map.of("query", "请举一个 UNDO 的例子"));
+                        } else {
+                            answer(exchange, "缺少上一轮上下文");
+                        }
+                    }
+                    default -> callTool(exchange, "search_course_knowledge", Map.of("query", latest));
+                }
+                return;
+            }
             if (latest.equals("测试管理员用量记录")) {
                 send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", "用量测试完成"))),
                     "usage", Map.of("prompt_tokens", 1000, "completion_tokens", 500,

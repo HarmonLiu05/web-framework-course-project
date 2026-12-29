@@ -919,14 +919,14 @@ function answerMarkup(answer, base) {
           ${source.page ? " · 第 " + source.page + " 页" : ""}
           ${source.section ? " · " + h(source.section) : ""}</summary>
         <blockquote>${h(source.text)}</blockquote>
-        <a href="${base}/documents/${source.documentId}/download">下载原文</a>
+        <a href="${base}/documents/${source.documentId}/download">下载资料当前版本</a>
       </details>`).join("")}
     </div>` : ""}`;
 }
 
 async function knowledgePage(epoch) {
   const [courses, { embedding, answer }] = await Promise.all([api("/api/courses"), api("/api/ai/knowledge")]);
-  const canAsk = embedding.available && answer.available;
+  const canAsk = answer.available;
   if (epoch !== state.epoch) return;
   const course = courses.find(entry => entry.id === state.knowledgeCourse) ?? courses[0];
   state.knowledgeCourse = course?.id ?? null;
@@ -936,7 +936,7 @@ async function knowledgePage(epoch) {
     return;
   }
   const base = `/api/courses/${course.id}/knowledge`;
-  let documents = await api(base + "/documents");
+  let [documents, conversation] = await Promise.all([api(base + "/documents"), api(base + "/chat")]);
   if (epoch !== state.epoch) return;
 
   view.innerHTML = pageHead("课程知识库", "",
@@ -947,18 +947,19 @@ async function knowledgePage(epoch) {
     <div class="columns">
       ${panel("课程资料", '<div id="document-list" aria-live="polite"></div>')}
       <section class="panel ask-panel">
-        <div class="panel-head"><h2>资料答疑</h2></div>
+        <div class="panel-head"><h2>资料答疑</h2><button type="button" id="new-course-chat">新对话</button></div>
+        <div id="course-chat-messages" class="course-chat-messages" role="log" aria-label="课程对话"></div>
         <form class="panel-body form-stack" id="ask-form">
-          ${embedding.available ? "" : '<p class="notice">课程知识库的向量服务尚未配置。</p>'}
+          ${embedding.available ? "" : '<p class="notice">课程知识库的向量服务尚未配置，课件检索暂不可用。</p>'}
           ${answer.available ? `<p class="hint">答疑模型 ${h(answer.model)}</p>` :
             '<p class="notice">请在 <a href="#agent">微信 Agent</a> 配置对话模型。</p>'}
-          <label>课程问题<textarea name="question" required maxlength="2000" rows="4"
+          <label>消息<textarea name="question" required maxlength="2000" rows="2"
             placeholder="例如，UNDO 和 REDO 有什么区别？"></textarea></label>
           ${canAsk ? `<label class="check"><input type="checkbox" name="consent" required>
-            同意将问题发送至 ${h(embedding.provider)} 检索，并将问题和相关片段发送至 ${h(answer.provider)} 回答。</label>` : ""}
-          <div class="actions"><button class="primary" ${canAsk ? "" : "disabled"}>查找资料并回答</button></div>
+            同意将消息、近期对话和相关片段发送至 ${h(answer.provider)}，查课件时将检索问题发送至 ${h(embedding.provider)}。</label>` : ""}
+          <div class="actions"><button class="primary" ${canAsk ? "" : "disabled"}>发送</button></div>
         </form>
-        <div id="answer" class="answer" aria-live="polite"></div>
+        <div id="course-chat-status" class="answer" aria-live="polite"></div>
       </section>
     </div>`;
   $("#knowledge-course").onchange = event => { state.knowledgeCourse = Number(event.target.value); render(); };
@@ -996,7 +997,6 @@ async function knowledgePage(epoch) {
         case "delete-file":
           if (confirm(`删除「${document.name}」及其索引？`)) {
             await jsonWrite("DELETE", `${base}/documents/${id}`);
-            $("#answer").replaceChildren();
             await refresh();
           }
           break;
@@ -1015,26 +1015,62 @@ async function knowledgePage(epoch) {
       notify(failure.message);
     }
   };
-  $("#ask-form").onsubmit = async event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const output = $("#answer");
-    const button = $("button", form);
-    const data = new FormData(form);
-    button.disabled = true;
-    output.innerHTML = '<p class="hint" role="status">正在检索和生成回答…</p>';
+  const form = $("#ask-form");
+  const submit = $("button", form);
+  const startChat = $("#new-course-chat");
+  const output = $("#course-chat-status");
+  const messages = $("#course-chat-messages");
+  const drawConversation = () => {
+    messages.innerHTML = conversation.turns.map(turn => `
+      <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(turn.question)}</p></article>
+      <article class="course-chat-assistant"><strong>课程助手</strong>${answerMarkup(turn.reply, base)}</article>
+    `).join("") || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
+    messages.scrollTop = messages.scrollHeight;
+  };
+  startChat.onclick = async () => {
+    startChat.disabled = true;
+    submit.disabled = true;
     try {
-      const response = await jsonWrite("POST", base + "/ask", {
-        question: data.get("question"), consent: data.has("consent")
-      });
-      output.innerHTML = answerMarkup(response, base);
+      const next = await jsonWrite("POST", base + "/chat/new");
+      if (epoch !== state.epoch) return;
+      conversation = next;
+      form.elements.question.value = "";
+      output.replaceChildren();
+      drawConversation();
     } catch (failure) {
-      output.innerHTML = `<p class="error" role="alert">${h(failure.message)}</p>`;
+      if (epoch === state.epoch) notify(failure.message);
     } finally {
-      button.disabled = false;
+      startChat.disabled = false;
+      submit.disabled = !canAsk;
+    }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const question = data.get("question").trim();
+    if (!question) return;
+    submit.disabled = true;
+    startChat.disabled = true;
+    output.innerHTML = '<p class="hint" role="status">课程助手正在回复…</p>';
+    try {
+      const next = await jsonWrite("POST", base + "/chat", {
+        question, consent: data.has("consent"), threadId: conversation.threadId,
+        lastTurn: conversation.turns.at(-1)?.id ?? 0
+      });
+      if (epoch !== state.epoch) return;
+      conversation = next;
+      if (form.elements.question.value.trim() === question) form.elements.question.value = "";
+      output.replaceChildren();
+      drawConversation();
+    } catch (failure) {
+      if (epoch === state.epoch) output.innerHTML = `<p class="error" role="alert">${h(failure.message)}</p>`;
+    } finally {
+      submit.disabled = !canAsk;
+      startChat.disabled = false;
     }
   };
   draw();
+  drawConversation();
   queuePoll();
 }
 
@@ -1051,7 +1087,6 @@ function fileEditor(base, document, embedding, refresh) {
     const path = base + "/documents" + (document ? "/" + document.id : "");
     const uploaded = await jsonWrite(document ? "PUT" : "POST", path, data);
     return async () => {
-      if (document) $("#answer")?.replaceChildren();
       if (indexNow && uploaded.state !== "READY") {
         try {
           await jsonWrite("POST", `${base}/documents/${uploaded.id}/index`, { consent: true });
