@@ -90,6 +90,19 @@ class AgentNotices {
         return state(workspace).filter(value -> !value.confirmed() && value.draft() != null).map(this::decode);
     }
 
+    boolean hasDraft(Workspace workspace) {
+        return state(workspace).filter(value -> value.draft() != null).isPresent();
+    }
+
+    @Transactional
+    public void discard(Workspace workspace) {
+        lock(workspace, false);
+        db.sql("""
+            UPDATE agent_notice_state SET draft_id = NULL, draft_json = NULL
+            WHERE user_id = ? AND thread_id = ? AND connection_id = ? AND confirmed = FALSE
+            """).params(workspace.userId(), workspace.threadId(), workspace.accountKey()).update();
+    }
+
     @Transactional
     public Pending extract(Workspace workspace, UUID image, UUID event, Draft draft, boolean retry) {
         lock(workspace, true);

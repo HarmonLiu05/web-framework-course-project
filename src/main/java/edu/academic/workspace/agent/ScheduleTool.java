@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -63,17 +62,6 @@ class ScheduleTool {
         Map.entry("from", string("YYYY-MM-DD；查询时为开始日期，每周新增时省略则从最近一次开始")),
         Map.entry("through", string("YYYY-MM-DD；查询时为截止日期，每周新增时省略则持续重复"))), List.of("action"));
 
-    enum Creation { NONE, ONCE, WEEKLY }
-
-    private static final Pattern READ_ONLY = Pattern.compile("为什么|怎么|如何|假设|举例|示例|查看|查询|截图"
-        + "|(?:完成|结束|取消)(?:了|过)?(?:吗|没有|没)"
-        + "|(?:不要|不用|不需要|无需|不必|先别|先不|别).{0,12}(?:修改|改|调整|移到|挪到|取消|停止|删除|删掉|去掉|标记|完成)");
-    private static final Pattern EDIT = Pattern.compile("改|调整|移到|挪到|推迟|提前到|换到|更新");
-    private static final Pattern COMPLETE = Pattern.compile("标记|(?:标|设)为(?:已完成|未完成|已做|未做|待办)|勾选"
-        + "|把.{1,60}(?:完成|待办)|^完成.{1,80}");
-    private static final Pattern DELETE = Pattern.compile("删除|删掉|去掉|移除|取消");
-    private static final Pattern STOP = Pattern.compile("停止|结束|取消|删除|不再|停掉");
-
     private final Agenda agenda;
     private final WeeklySchedules weekly;
     private final Accounts accounts;
@@ -92,7 +80,7 @@ class ScheduleTool {
     }
 
     @Transactional
-    public Object execute(Workspace workspace, UUID event, String question, JsonNode args, Creation creation) {
+    public Object execute(Workspace workspace, UUID event, JsonNode args) {
         String action = required(args, "action", 20);
         long userId = workspace.userId();
         ZoneId zone = accounts.zone(userId);
@@ -100,34 +88,26 @@ class ScheduleTool {
         if (!workspaces.lockActive(workspace)) throw ApiException.badRequest("微信连接或对话已变更，请重发指令。");
         return switch (action) {
             case "create" -> {
-                requireCreation(creation, Creation.ONCE);
                 allow(args, "action", "title", "kind", "course", "starts_at", "due_at", "location", "requirements");
                 yield agenda.create(userId, itemInput(workspace, event, zone, args, null));
             }
-            case "create_weekly" -> {
-                requireCreation(creation, Creation.WEEKLY);
-                yield createWeekly(workspace, event, zone, args);
-            }
+            case "create_weekly" -> createWeekly(workspace, event, zone, args);
             case "update" -> {
-                requireEdit(question, EDIT);
                 allow(args, "action", "item_id", "title", "kind", "course", "starts_at", "due_at", "location", "requirements");
                 yield agenda.edit(userId, itemId(args), item -> itemInput(workspace, event, zone, args, item));
             }
             case "complete" -> {
-                requireEdit(question, COMPLETE);
                 allow(args, "action", "item_id", "completed");
                 if (!args.path("completed").isBoolean()) throw invalid();
                 yield agenda.complete(userId, itemId(args), args.path("completed").asBoolean());
             }
             case "delete" -> {
-                requireEdit(question, DELETE);
                 allow(args, "action", "item_id");
                 long id = itemId(args);
                 agenda.delete(userId, id);
                 yield Map.of("id", id, "deleted", true);
             }
             case "stop_weekly" -> {
-                requireEdit(question, STOP);
                 allow(args, "action", "rule_id");
                 var id = UUID.fromString(required(args, "rule_id", 36));
                 weekly.stop(userId, id);
@@ -266,17 +246,5 @@ class ScheduleTool {
 
     private static boolean matches(String value, String title) {
         return value.toLowerCase(Locale.ROOT).contains(title);
-    }
-
-    private static void requireCreation(Creation actual, Creation expected) {
-        if (actual != expected) throw ApiException.badRequest(actual == Creation.NONE
-            ? "请先明确告诉我需要添加日程。" : "请按用户已经选择的重复方式添加日程。");
-    }
-
-    private static void requireEdit(String question, Pattern action) {
-        if (READ_ONLY.matcher(question).find() || !action.matcher(question).find()
-            || question.matches("^(?:取消|删除|删掉|停止|完成)[。！! ]*$")) {
-            throw ApiException.badRequest("请明确告诉我要操作哪条日程，以及要做的改动。");
-        }
     }
 }

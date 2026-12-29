@@ -1,16 +1,33 @@
 package edu.academic.workspace.infrastructure.ai;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.openai.client.OpenAIClient;
+import com.openai.client.okhttp.OpenAIOkHttpClient;
+import com.openai.core.JsonValue;
+import com.openai.core.Timeout;
+import com.openai.errors.OpenAIException;
+import com.openai.errors.OpenAIIoException;
+import com.openai.errors.OpenAIServiceException;
+import com.openai.models.ResponseFormatJsonObject;
+import com.openai.models.chat.completions.ChatCompletionCreateParams;
+import com.openai.models.chat.completions.ChatCompletionMessageParam;
+import com.openai.models.chat.completions.ChatCompletionStreamOptions;
+import com.openai.models.chat.completions.ChatCompletionTool;
 import edu.academic.workspace.common.ApiException;
+import jakarta.annotation.PreDestroy;
+import java.io.IOException;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Consumer;
+import okhttp3.OkHttpClient;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
@@ -23,18 +40,21 @@ import org.springframework.web.client.RestClientResponseException;
 @Component
 public class AiGateway {
     private static final String CLOUDFLARE_BGE_M3 = "@cf/baai/bge-m3";
+    private static final String CHAT_PATH = "/chat/completions";
+    private static final TypeReference<List<ChatCompletionMessageParam>> CHAT_MESSAGES = new TypeReference<>() {};
+    private static final TypeReference<List<ChatCompletionTool>> CHAT_TOOLS = new TypeReference<>() {};
 
     public record Availability(boolean available, String provider) {}
     public record AnswerAvailability(boolean available, String provider, String model) {}
 
     private final AiSettings settings;
     private final ObjectMapper json;
-    private final RestClient client;
+    private final OkHttpClient chatTransport = new OkHttpClient.Builder().followRedirects(false).build();
+    private final Optional<OpenAIClient> chatClient;
+    private final Optional<OpenAIClient> agentClient;
     private final RestClient embeddingClient;
-    private final RestClient agentClient;
     private final AgentModels agentModels;
     private final AiUsage usage;
-    private final JdkClientHttpRequestFactory factory;
 
     AiGateway(AiSettings settings, ObjectMapper json, AgentModels agentModels, AiUsage usage) {
         this.settings = settings;
@@ -42,11 +62,19 @@ public class AiGateway {
         var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build();
         this.agentModels = agentModels;
         this.usage = usage;
-        factory = new JdkClientHttpRequestFactory(http);
+        var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(35));
-        this.client = client(factory, baseUrl(), settings.apiKey());
         this.embeddingClient = client(factory, embeddingBaseUrl(), settings.embeddingApiKey());
-        this.agentClient = client(factory, settings.agentBaseUrl().toString().replaceFirst("/+$", ""), settings.agentApiKey());
+        this.chatClient = configuredClient(settings.baseUrl(), settings.apiKey());
+        this.agentClient = configuredClient(settings.agentBaseUrl(), settings.agentApiKey());
+    }
+
+    @PreDestroy
+    void close() {
+        chatClient.ifPresent(OpenAIClient::close);
+        agentClient.ifPresent(OpenAIClient::close);
+        chatTransport.dispatcher().executorService().shutdown();
+        chatTransport.connectionPool().evictAll();
     }
 
     private static RestClient client(JdkClientHttpRequestFactory factory, String url, String key) {
@@ -105,13 +133,11 @@ public class AiGateway {
     }
 
     public JsonNode chatJson(long userId, String instructions, Object content, boolean vision) {
-        var body = Map.of(
-            "model", vision ? settings.visionModel() : settings.chatModel(),
-            "response_format", Map.of("type", "json_object"),
-            "messages", List.of(Map.of("role", "system", "content", instructions),
-                Map.of("role", "user", "content", content))
-        );
-        return jsonAnswer(post(userId, "/chat/completions", body));
+        requireAvailable();
+        String host = settings.baseUrl().getHost();
+        var params = chatParams(vision ? settings.visionModel() : settings.chatModel(), messages(instructions, content))
+            .responseFormat(ResponseFormatJsonObject.builder().build());
+        return jsonAnswer(chatCompletion(userId, chatClient.orElseThrow(), host, false, params, null));
     }
 
     public JsonNode agentAnswerJson(long userId, String instructions, Object content) {
@@ -128,17 +154,15 @@ public class AiGateway {
 
     private JsonNode agentJson(long userId, String instructions, Object content, boolean vision, Consumer<String> deltas) {
         var model = agentModel(userId);
-        var body = agentBody(model, vision ? model.vision() : model.chat(), List.of(Map.of("role", "system", "content", instructions),
-            Map.of("role", "user", "content", content)));
-        body.put("response_format", Map.of("type", "json_object"));
-        return jsonAnswer(agentCompletion(userId, model, body, deltas));
+        var params = agentParams(model, vision ? model.vision() : model.chat(), messages(instructions, content))
+            .responseFormat(ResponseFormatJsonObject.builder().build());
+        return jsonAnswer(chatCompletion(userId, model.client(), model.host(), model.ownKey(), params, deltas));
     }
 
     public String agentImageAnswer(long userId, String instructions, Object content) {
         var model = agentModel(userId);
-        var body = agentBody(model, model.vision(), List.of(Map.of("role", "system", "content", instructions),
-            Map.of("role", "user", "content", content)));
-        String answer = post(userId, model.client(), model.host(), model.ownKey(), "/chat/completions", body)
+        var params = agentParams(model, model.vision(), messages(instructions, content));
+        String answer = chatCompletion(userId, model.client(), model.host(), model.ownKey(), params, null)
             .path("choices").path(0).path("message").path("content").asText("").strip();
         if (answer.isBlank()) throw invalidResponse();
         return answer;
@@ -163,11 +187,11 @@ public class AiGateway {
 
     public JsonNode chatWithTools(long userId, List<?> messages, List<?> tools, Consumer<String> deltas) {
         var model = agentModel(userId);
-        var body = agentBody(model, model.chat(), messages);
+        var params = agentParams(model, model.chat(), messages);
         if (!tools.isEmpty()) {
-            body.put("tools", tools);
+            params.tools(json.convertValue(tools, CHAT_TOOLS));
         }
-        JsonNode message = agentCompletion(userId, model, body, deltas)
+        JsonNode message = chatCompletion(userId, model.client(), model.host(), model.ownKey(), params, deltas)
             .path("choices").path(0).path("message");
         if (!message.isObject()) {
             throw invalidResponse();
@@ -175,56 +199,78 @@ public class AiGateway {
         return message;
     }
 
-    private JsonNode agentCompletion(long userId, AgentModel model, Map<String, Object> body, Consumer<String> deltas) {
-        String path = "/chat/completions";
-        if (deltas == null) return post(userId, model.client(), model.host(), model.ownKey(), path, body);
-        body.put("stream", true);
-        body.put("stream_options", Map.of("include_usage", true));
+    private JsonNode chatCompletion(long userId, OpenAIClient provider, String host, boolean ownKey,
+                                    ChatCompletionCreateParams.Builder params, Consumer<String> deltas) {
+        if (deltas != null) {
+            params.streamOptions(ChatCompletionStreamOptions.builder().includeUsage(true).build());
+        }
+        var request = params.build();
+        var completions = provider.chat().completions().withRawResponse();
         JsonNode result = null;
-        try {
-            result = model.client().post().uri(path).contentType(MediaType.APPLICATION_JSON)
-                .accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON).body(body).exchange((request, response) -> {
-                    if (!response.getStatusCode().is2xxSuccessful()) throw providerFailure(response.getStatusCode().value());
-                    var type = response.getHeaders().getContentType();
-                    if (type != null && MediaType.TEXT_EVENT_STREAM.isCompatibleWith(type)) {
-                        return new ModelEventStream().read(response.getBody(), json, deltas);
-                    }
-                    return json.readTree(response.getBody());
-                });
+        // Compatible providers may return plain JSON for a streaming request or omit OpenAI metadata.
+        try (var response = deltas == null ? completions.create(request) : completions.createStreaming(request)) {
+            boolean streaming = deltas != null && response.headers().values("content-type").stream().anyMatch(value ->
+                MediaType.TEXT_EVENT_STREAM.isCompatibleWith(MediaType.parseMediaType(value)));
+            result = streaming ? new ModelEventStream().read(response.body(), json, deltas) : json.readTree(response.body());
             if (result == null) throw invalidResponse();
             return result;
-        } catch (ResourceAccessException ex) {
+        } catch (OpenAIServiceException ex) {
+            throw providerFailure(ex.statusCode());
+        } catch (OpenAIIoException ex) {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "无法连接 AI 服务或请求超时，请重试。");
-        } catch (RestClientException ex) {
+        } catch (OpenAIException | IOException | IllegalArgumentException ex) {
             throw invalidResponse();
         } finally {
-            usage.record(userId, model.host(), model.chat(), model.ownKey(), path, result);
+            usage.record(userId, host, request.model().orElseThrow().asString(), ownKey, CHAT_PATH, result);
         }
     }
 
-    private record AgentModel(RestClient client, String host, String chat, String vision, boolean ownKey) {}
+    private record AgentModel(OpenAIClient client, String host, String chat, String vision, boolean ownKey) {}
+
+    private Optional<OpenAIClient> configuredClient(URI url, String key) {
+        return key.isBlank() ? Optional.empty() : Optional.of(providerClient(url, key));
+    }
+
+    private OpenAIClient providerClient(URI url, String key) {
+        return OpenAIOkHttpClient.builder()
+            .okHttpClient(chatTransport)
+            .baseUrl(baseUrl(url))
+            .apiKey(key)
+            .timeout(Timeout.builder().connect(Duration.ofSeconds(8)).read(Duration.ofSeconds(35))
+                .request(Optional.empty()).build())
+            .maxRetries(0)
+            .disableTelemetry(true)
+            .build();
+    }
 
     private AgentModel agentModel(long userId) {
         var custom = agentModels.credentials(userId);
         if (custom.isPresent()) {
             var model = custom.get();
-            return new AgentModel(client(factory, model.url().toString(), model.key()), model.url().getHost(),
+            return new AgentModel(providerClient(model.url(), model.key()), model.url().getHost(),
                 model.model(), model.visionModel(), true);
         }
         if (settings.agentApiKey().isBlank()) {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "微信 Agent 的 AI 服务尚未配置。");
         }
-        return new AgentModel(agentClient, settings.agentBaseUrl().getHost(), settings.agentChatModel(), settings.agentChatModel(), false);
+        return new AgentModel(agentClient.orElseThrow(), settings.agentBaseUrl().getHost(),
+            settings.agentChatModel(), settings.agentChatModel(), false);
     }
 
-    private Map<String, Object> agentBody(AgentModel model, String modelName, List<?> messages) {
-        var body = new LinkedHashMap<String, Object>();
-        body.put("model", modelName);
-        body.put("messages", messages);
+    private ChatCompletionCreateParams.Builder agentParams(AgentModel model, String modelName, List<?> messages) {
+        var params = chatParams(modelName, messages);
         if ("api.deepseek.com".equalsIgnoreCase(model.host())) {
-            body.put("thinking", Map.of("type", "disabled"));
+            params.putAdditionalBodyProperty("thinking", JsonValue.from(Map.of("type", "disabled")));
         }
-        return body;
+        return params;
+    }
+
+    private ChatCompletionCreateParams.Builder chatParams(String model, List<?> messages) {
+        return ChatCompletionCreateParams.builder().model(model).messages(json.convertValue(messages, CHAT_MESSAGES));
+    }
+
+    private static List<?> messages(String instructions, Object content) {
+        return List.of(Map.of("role", "system", "content", instructions), Map.of("role", "user", "content", content));
     }
 
     public List<float[]> embed(long userId, List<String> input) {
@@ -274,11 +320,6 @@ public class AiGateway {
         }
     }
 
-    private JsonNode post(long userId, String path, Map<String, ?> body) {
-        requireAvailable();
-        return post(userId, client, settings.baseUrl().getHost(), false, path, body);
-    }
-
     private JsonNode post(long userId, RestClient provider, String host, boolean ownKey, String path, Map<String, ?> body) {
         JsonNode response = null;
         try {
@@ -308,12 +349,12 @@ public class AiGateway {
         return new ApiException(HttpStatus.BAD_GATEWAY, message);
     }
 
-    private String baseUrl() {
-        return settings.baseUrl().toString().replaceFirst("/+$", "");
+    private static String baseUrl(URI url) {
+        return url.toString().replaceFirst("/+$", "");
     }
 
     private String embeddingBaseUrl() {
-        return settings.embeddingBaseUrl().toString().replaceFirst("/+$", "");
+        return baseUrl(settings.embeddingBaseUrl());
     }
 
     private static ApiException invalidResponse() {

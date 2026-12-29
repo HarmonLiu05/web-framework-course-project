@@ -9,6 +9,7 @@ import edu.academic.workspace.knowledge.KnowledgeAnswers;
 import edu.academic.workspace.schedule.Agenda;
 import edu.academic.workspace.schedule.NoticeExtraction;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -32,16 +33,10 @@ class AcademicTools {
     private static final Pattern RECENT_FILE = Pattern.compile("刚发|刚传|刚上传|最新|最近|最后一|上一份|刚才");
     static final String SEARCH_COURSE = "search_course_materials";
     static final String REMIND = "remind_deadline";
+    static final String PERSONAL_REMINDER = "create_reminder";
     static final String EXTRACT = "extract_notice_draft";
     static final String AMEND = "amend_notice_draft";
     static final String READ_IMAGE = "read_workspace_image";
-    private static final Pattern REMINDER_REQUEST = Pattern.compile("提醒我|(?:帮|给|替)我.{0,10}提醒|设置.{0,10}提醒|建.{0,6}提醒|提醒一下");
-    private static final Pattern NON_ACTION = Pattern.compile("不用|不要|别(?:提醒|加|录入)|取消|怎么|如何|举例|假设|什么是|已经|能否查看");
-    private static final Pattern NOTICE_REQUEST = Pattern.compile("加|录入|识别|提取|生成.*草稿|添加|创建|建.*日程");
-    private static final Pattern IMAGE_REFERENCE = Pattern.compile("截图|图片|这张图|图[里中上]");
-    private static final Pattern IMAGE_QUERY = Pattern.compile("什么|哪里|多少|哪[个天]|几[点号时]|吗|么|[？?]|看|读|总结|识别|描述|解释|分析|提取");
-    private static final Pattern DEADLINE_IMAGE_FIELD = Pattern.compile("截止时间|截止日期|考试时间|课程名|时间|日期");
-    private static final Pattern NOTICE_INSERT = Pattern.compile("加.{0,5}(?:日程|ddl|待办)|帮我加一下|录入|生成.{0,5}草稿", Pattern.CASE_INSENSITIVE);
     private static final Pattern TIME_EVIDENCE = Pattern.compile(
         "(?:[0-9零〇一二三四五六七八九十两]{1,2}\\s*[点时時]|[0-9]{1,2}[:：][0-9]{2})");
     private static final Pattern DATE_EVIDENCE = Pattern.compile(
@@ -63,12 +58,14 @@ class AcademicTools {
     private final Agenda agenda;
     private final Accounts accounts;
     private final WeixinReminders reminders;
+    private final AgentPersonalReminders personalReminders;
     private final AgentNotices notices;
     private final NoticeExtraction extraction;
     private final ScheduleTool schedule;
 
     AcademicTools(DeadlineTool deadlines, WorkspaceFiles files, Courses courses, KnowledgeAnswers knowledge, Agenda agenda,
-                  Accounts accounts, WeixinReminders reminders, AgentNotices notices, NoticeExtraction extraction,
+                  Accounts accounts, WeixinReminders reminders, AgentPersonalReminders personalReminders,
+                  AgentNotices notices, NoticeExtraction extraction,
                   ScheduleTool schedule) {
         this.deadlines = deadlines;
         this.files = files;
@@ -77,6 +74,7 @@ class AcademicTools {
         this.agenda = agenda;
         this.accounts = accounts;
         this.reminders = reminders;
+        this.personalReminders = personalReminders;
         this.notices = notices;
         this.extraction = extraction;
         this.schedule = schedule;
@@ -90,14 +88,23 @@ class AcademicTools {
                 Map.of("id", string("文件 ID"), "name", string("准确文件名"), "format", string("扩展名，如 pdf，不带点"),
                     "source", Map.of("type", "string", "enum", List.of("WEIXIN", "WEB"))), List.of()),
             definition(SEARCH_COURSE, "在学业账号的课程知识库中回答当前问题，结果包含资料引用。",
-                Map.of("course", string("课程名或可唯一匹配的简称")), List.of("course")),
+                Map.of("course", string("课程名或简称；未提及课程时可省略"),
+                    "question", string("追问时根据对话补全指代，传可独立检索的问题；否则可省略")), List.of()),
             definition(REMIND, "应用户明确要求，为已查到的具体日程创建微信提醒。",
                 Map.of("id", Map.of("type", "integer", "description", "list_deadlines 返回的日程 id"),
                     "minutes_before", Map.of("type", "integer", "minimum", 0, "maximum", 525600,
                         "description", "提前的分钟数，半小时=30，一小时=60")), List.of("id", "minutes_before")),
+            definition(PERSONAL_REMINDER, "应用户明确要求，为文字事项创建一次微信提醒。绝对时间和相对时长二选一。",
+                Map.of("message", string("要提醒的事项"),
+                    "at", string("账号时区的 YYYY-MM-DDTHH:mm；时间仍有歧义时先询问"),
+                    "after_seconds", Map.of("type", "integer", "minimum", 1, "description", "从收到微信消息开始的秒数")),
+                List.of("message")),
             ScheduleTool.DEFINITION));
         if (recentImage) {
-            tools.add(definition(EXTRACT, "从刚收到的通知截图提取日程草稿，不保存日程。", Map.of(), List.of()));
+            tools.add(definition(READ_IMAGE, "回答用户对刚收到的截图内容的提问。", Map.of(), List.of()));
+            tools.add(definition(EXTRACT, "从刚收到的通知截图提取日程草稿，不保存日程。",
+                Map.of("retry", Map.of("type", "boolean", "description", "用户要求重新核对截图或补看草稿遗漏字段时为 true")),
+                List.of()));
         }
         if (pendingDraft) {
             tools.add(definition(AMEND, "根据用户这条消息补充通知草稿，仍需用户确认。",
@@ -142,8 +149,8 @@ class AcademicTools {
         return new Output(Map.of("name", file.entry().name()), List.of(), "已发回原件「" + file.entry().name() + "」。");
     }
 
-    Output execute(Workspace workspace, UUID event, String question, String tool, JsonNode args, Set<Long> referencedIds,
-                   ScheduleTool.Creation scheduleCreation) {
+    Output execute(Workspace workspace, UUID event, Instant receivedAt, String question, String tool, JsonNode args,
+                   Set<Long> referencedIds) {
         long userId = workspace.userId();
         if (args == null || !args.isObject()) throw invalid();
         return switch (tool) {
@@ -159,9 +166,11 @@ class AcademicTools {
             }
             case READ_FILE -> read(userId, args);
             case SEARCH_COURSE -> search(workspace, question, args);
-            case REMIND -> remind(workspace, event, question, args, referencedIds);
-            case ScheduleTool.NAME -> new Output(schedule.execute(workspace, event, question, args, scheduleCreation));
-            case EXTRACT -> extract(workspace, event, question, args);
+            case REMIND -> remind(workspace, event, args, referencedIds);
+            case PERSONAL_REMINDER -> remindPersonal(workspace, event, receivedAt, args);
+            case ScheduleTool.NAME -> new Output(schedule.execute(workspace, event, args));
+            case EXTRACT -> extract(workspace, event, args);
+            case READ_IMAGE -> readImage(workspace, question, args);
             case AMEND -> amend(workspace, question, args);
             default -> throw invalid();
         };
@@ -184,8 +193,9 @@ class AcademicTools {
     }
 
     private Output search(Workspace workspace, String question, JsonNode args) {
-        allow(args, "course");
-        String name = normalized(required(args, "course", 100));
+        allow(args, "course", "question");
+        String name = normalized(optional(args, "course", 100));
+        String query = optional(args, "question", 1200);
         var owned = courses.list(workspace.userId());
         var matched = owned.stream().filter(course -> normalized(course.name()).equals(name)).toList();
         if (matched.isEmpty()) {
@@ -198,7 +208,8 @@ class AcademicTools {
             return new Output(choices, List.of(), reply);
         }
         try {
-            var answer = knowledge.ask(workspace.userId(), matched.getFirst().id(), question, workspace.modelConsent());
+            var answer = knowledge.ask(workspace.userId(), matched.getFirst().id(), query.isBlank() ? question : query,
+                workspace.modelConsent());
             return new Output(answer, List.of(), displayKnowledgeAnswer(answer));
         } catch (ApiException ex) {
             return new Output(Map.of("error", ex.getMessage()), List.of(), ex.getMessage());
@@ -224,11 +235,8 @@ class AcademicTools {
         return AcademicAgent.limit(answer.answer(), AcademicAgent.MAX_REPLY_LENGTH - sources.length()) + sources;
     }
 
-    private Output remind(Workspace workspace, UUID event, String question, JsonNode args, Set<Long> referencedIds) {
+    private Output remind(Workspace workspace, UUID event, JsonNode args, Set<Long> referencedIds) {
         allow(args, "id", "minutes_before");
-        if (!REMINDER_REQUEST.matcher(question).find() || NON_ACTION.matcher(question).find()) {
-            throw ApiException.badRequest("请明确告诉我要提醒哪个事项、提前多久。");
-        }
         var id = args.path("id");
         var minutes = args.path("minutes_before");
         if (!id.isIntegralNumber() || !id.canConvertToLong() || !referencedIds.contains(id.asLong())
@@ -249,35 +257,52 @@ class AcademicTools {
             + LOCAL_TIME.format(reminder.dueAt().atZone(accounts.zone(workspace.userId()))));
     }
 
-    private Output extract(Workspace workspace, UUID event, String question, JsonNode args) {
-        allow(args);
-        if (!NOTICE_REQUEST.matcher(question).find() || NON_ACTION.matcher(question).find()) {
-            throw ApiException.badRequest("请明确告诉我是否要从截图提取日程草稿。");
-        }
+    private Output extract(Workspace workspace, UUID event, JsonNode args) {
+        allow(args, "retry");
+        if (args.has("retry") && !args.path("retry").isBoolean()) throw invalid();
+        boolean retry = args.path("retry").asBoolean(false);
         var image = notices.recentImage(workspace)
             .orElseThrow(() -> ApiException.badRequest("请重新发一张通知截图。"));
-        var existing = notices.pending(workspace);
-        var pending = existing.orElseGet(() -> extractImage(workspace, image, event, false));
+        var pending = retry ? extractImage(workspace, image, event, true)
+            : notices.pending(workspace).orElseGet(() -> extractImage(workspace, image, event, false));
         return new Output(pending, List.of(), pending.preview());
     }
 
-    AgentWorkspaces.Result imageRequest(Workspace workspace, UUID event, String text) {
-        boolean refersToImage = IMAGE_REFERENCE.matcher(text).find()
-            || ((text.startsWith("这是什么") || text.startsWith("帮我看看")) && notices.recentImage(workspace).isPresent());
-        if (!refersToImage) return null;
-        boolean reread = text.contains("重新") || text.contains("再看");
-        boolean retryNotice = notices.pending(workspace).isPresent()
-            && (reread || DEADLINE_IMAGE_FIELD.matcher(text).find());
-        boolean insert = NOTICE_INSERT.matcher(text).find() && !NON_ACTION.matcher(text).find();
-        if (!retryNotice && !insert && !IMAGE_QUERY.matcher(text).find()) return null;
-        var image = notices.recentImage(workspace);
-        if (image.isEmpty()) return new AgentWorkspaces.Result("请重新发送要看的截图。", null);
-        if (retryNotice || insert) {
-            var pending = extractImage(workspace, image.get(), event, retryNotice);
-            return new AgentWorkspaces.Result(pending.preview(), EXTRACT);
+    private Output remindPersonal(Workspace workspace, UUID event, Instant receivedAt, JsonNode args) {
+        allow(args, "message", "at", "after_seconds");
+        String message = required(args, "message", 600);
+        if (args.has("at") == args.has("after_seconds")) throw invalid();
+        var zone = accounts.zone(workspace.userId());
+        Instant due;
+        if (args.has("at")) {
+            LocalDateTime local;
+            try {
+                local = LocalDateTime.parse(required(args, "at", 25));
+            } catch (DateTimeParseException e) {
+                throw invalid();
+            }
+            var offsets = zone.getRules().getValidOffsets(local);
+            if (offsets.size() != 1 || local.getYear() < 1900 || local.getYear() > 9999) {
+                throw ApiException.badRequest("请填写当前时区下有效且明确的提醒时间。");
+            }
+            due = local.toInstant(offsets.getFirst());
+        } else {
+            var seconds = args.path("after_seconds");
+            if (!seconds.isIntegralNumber() || !seconds.canConvertToLong() || seconds.asLong() < 1
+                || seconds.asLong() > (long) Integer.MAX_VALUE * 60) throw invalid();
+            due = receivedAt.plusSeconds(seconds.asLong());
+            if (due.atZone(zone).getYear() > 9999) throw invalid();
         }
-        String answer = extraction.answerAgentImage(workspace.userId(), files.file(workspace.userId(), image.get()).bytes(), text);
-        return new AgentWorkspaces.Result(answer, READ_IMAGE);
+        var result = personalReminders.create(workspace, event, message, due);
+        return new Output(Map.of("dueAt", due), List.of(), result.answer());
+    }
+
+    private Output readImage(Workspace workspace, String question, JsonNode args) {
+        allow(args);
+        var image = notices.recentImage(workspace)
+            .orElseThrow(() -> ApiException.badRequest("请重新发送要看的截图。"));
+        String answer = extraction.answerAgentImage(workspace.userId(), files.file(workspace.userId(), image).bytes(), question);
+        return new Output(Map.of("imageId", image), List.of(), answer);
     }
 
     private AgentNotices.Pending extractImage(Workspace workspace, UUID image, UUID event, boolean retry) {

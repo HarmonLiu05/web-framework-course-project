@@ -64,16 +64,21 @@ class AgentPersonalReminders {
         try {
             Instant due = dueAt(match.group(1).strip(), receivedAt, zone);
             if (due == null) return new Result(ASK_TIME, null);
-            UUID id = UUID.nameUUIDFromBytes((workspace.accountKey() + ":personal-reminder:" + event)
-                .getBytes(StandardCharsets.UTF_8));
-            var saved = reminders.create(workspace.userId(), workspace.accountKey(), id, message, due);
-            return new Result("已设置微信提醒。\n" + saved.message() + "\n提醒时间 " + DISPLAY.format(saved.dueAt().atZone(zone)),
-                "create_reminder");
+            return create(workspace, event, message, due);
         } catch (DateTimeException | IllegalArgumentException | ArithmeticException ex) {
             return new Result(ASK_TIME, null);
         } catch (ApiException ex) {
             return new Result(ex.getMessage(), null);
         }
+    }
+
+    Result create(Workspace workspace, UUID event, String message, Instant due) {
+        UUID id = UUID.nameUUIDFromBytes((workspace.accountKey() + ":personal-reminder:" + event)
+            .getBytes(StandardCharsets.UTF_8));
+        var saved = reminders.create(workspace.userId(), workspace.accountKey(), id, message, due);
+        var zone = accounts.zone(workspace.userId());
+        return new Result("已设置微信提醒。\n" + saved.message() + "\n提醒时间 " + DISPLAY.format(saved.dueAt().atZone(zone)),
+            AcademicTools.PERSONAL_REMINDER);
     }
 
     private static Instant dueAt(String value, Instant receivedAt, ZoneId zone) {
