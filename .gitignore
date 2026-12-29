@@ -1,0 +1,19 @@
+# Maven build output
+**/target/
+
+# Java build output
+*.class
+
+# Local IDE settings
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+
+# Local environment and logs
+.env
+.env.*
+!.env.example
+*.log
