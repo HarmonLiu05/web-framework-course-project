@@ -289,6 +289,17 @@ dialog::backdrop { background: #12243584; }
 .course-chat-messages .course-chat-user { width: fit-content; max-width: 85%; margin-left: auto; }
 .course-chat-user .answer-body { margin: 0; padding: .6rem .85rem; background: var(--accent-light); border-radius: 15px; }
 .course-chat-assistant .answer-body { margin: .35rem 0; padding: 0; background: none; }
+.course-chat-user .markdown-content { padding: .6rem .85rem; background: var(--accent-light); border-radius: 15px; }
+.markdown-content { overflow-wrap: anywhere; line-height: 1.65; }
+.markdown-content > :first-child { margin-top: 0; }
+.markdown-content > :last-child { margin-bottom: 0; }
+.markdown-content h1, .markdown-content h2, .markdown-content h3 { margin: 1em 0 .35em; }
+.markdown-content pre, .markdown-content .markdown-math { overflow-x: auto; padding: .6rem .8rem; }
+.markdown-content pre { background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; }
+.markdown-content pre code { white-space: pre; }
+.markdown-content table { display: block; overflow-x: auto; border-collapse: collapse; }
+.markdown-content th, .markdown-content td { border: 1px solid var(--line); padding: .35rem .55rem; }
+.markdown-preview { max-height: 65vh; overflow: auto; }
 .course-chat-composer { border-top: 1px solid var(--line); background: var(--surface); }
 .ask-panel .course-chat-composer textarea { min-height: 2.75rem; max-height: 8rem; }
 .course-chat-composer .hint, #course-chat-status p { margin: 0; }

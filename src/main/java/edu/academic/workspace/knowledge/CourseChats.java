@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -38,6 +39,8 @@ class CourseChats {
 
     interface Observer {
         default void status(String text) {}
+        default void resetDraft() {}
+        default Consumer<String> deltas() { return null; }
 
         default Chat persist(Supplier<Chat> operation) {
             return operation.get();
@@ -142,14 +145,16 @@ class CourseChats {
             messages.add(Map.of("role", "assistant", "content", content));
         }
         messages.add(Map.of("role", "user", "content", question));
-        var result = ai.chatWithTools(userId, messages, TOOLS);
+        var result = ai.chatWithTools(userId, messages, TOOLS, observer.deltas());
         var calls = result.path("tool_calls");
         if (calls.isArray() && !calls.isEmpty()) {
+            observer.resetDraft();
             var function = calls.get(0).path("function");
             return switch (function.path("name").asText()) {
                 case SEARCH -> {
                     observer.status("正在检索课件并整理引用");
-                    yield knowledge.ask(userId, course.id(), searchQuery(function.path("arguments").asText(), question), true);
+                    yield knowledge.ask(userId, course.id(), searchQuery(function.path("arguments").asText(), question),
+                        true, observer.deltas(), observer::resetDraft);
                 }
                 case PREVIOUS -> chat.turns().reversed().stream().filter(turn -> !turn.reply().citations().isEmpty()).findFirst()
                     .map(turn -> new Answer(true, "上一条资料回答引用了以下来源。", turn.reply().citations()))

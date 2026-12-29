@@ -37,10 +37,12 @@ import org.springframework.web.multipart.MultipartFile;
 
 @Repository
 class Documents {
+    private static final int MARKDOWN_PREVIEW_BYTES = 64 * 1024;
     static final long MAX_BYTES = 90_000_000L;
     enum State { UPLOADED, INDEXING, READY, STALE, FAILED }
     record Document(long id, String name, Format format, long size, int version, State state, String indexError) {}
     record FileContent(String name, Format format, byte[] bytes) {}
+    record MarkdownPreview(String text, boolean truncated) {}
     record IndexFile(Format format, Path path) implements AutoCloseable {
         @Override public void close() throws IOException { Files.deleteIfExists(path); }
     }
@@ -156,6 +158,32 @@ class Documents {
                 }
                 return new FileContent(rs.getString(1), Format.valueOf(rs.getString(2)), rs.getBytes(4));
             }).optional().orElseThrow(() -> ApiException.notFound("未找到此文档。"));
+    }
+
+    MarkdownPreview markdownPreview(long userId, long courseId, long id) throws IOException {
+        courses.require(userId, courseId);
+        try {
+            return db.sql("SELECT file_format, file_bytes FROM course_document WHERE id = ? AND course_id = ?")
+                .params(id, courseId).query((rs, row) -> {
+                    if (!Format.MARKDOWN.name().equals(rs.getString(1))) {
+                        throw ApiException.badRequest("这个入口仅预览 Markdown 资料。");
+                    }
+                    try (var input = rs.getBinaryStream(2)) {
+                        byte[] bytes = input.readNBytes(MARKDOWN_PREVIEW_BYTES + 1);
+                        boolean truncated = bytes.length > MARKDOWN_PREVIEW_BYTES;
+                        int length = Math.min(bytes.length, MARKDOWN_PREVIEW_BYTES);
+                        if (truncated) {
+                            while (length > 0 && (bytes[length] & 0xc0) == 0x80) length--;
+                        }
+                        String text = new String(bytes, 0, length, java.nio.charset.StandardCharsets.UTF_8);
+                        return new MarkdownPreview(text.startsWith("\uFEFF") ? text.substring(1) : text, truncated);
+                    } catch (IOException cause) {
+                        throw new UncheckedIOException(cause);
+                    }
+                }).optional().orElseThrow(() -> ApiException.notFound("未找到此文档。"));
+        } catch (UncheckedIOException cause) {
+            throw cause.getCause();
+        }
     }
 
     Optional<Work> claim(long userId, long courseId, long id) {

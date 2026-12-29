@@ -24,7 +24,7 @@ class SecurityConfiguration {
                 "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")))
             .authorizeHttpRequests(requests -> requests
                 .requestMatchers("/", "/index.html", "/app.js", "/styles.css", "/error",
-                    "/api/session/csrf", "/api/session/register", "/api/session/login").permitAll()
+                    "/vendor/markdown/**", "/api/session/csrf", "/api/session/register", "/api/session/login").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")
                 .anyRequest().authenticated())
             .exceptionHandling(errors -> errors

@@ -88,6 +88,12 @@ class KnowledgeController {
         });
     }
 
+    @GetMapping("/documents/{id}/markdown")
+    Documents.MarkdownPreview markdown(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId,
+                                       @PathVariable long id) throws IOException {
+        return documents.markdownPreview(user.id(), courseId, id);
+    }
+
     @PostMapping("/documents/{id}/index")
     @ResponseStatus(HttpStatus.ACCEPTED)
     Documents.Document index(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId,
@@ -131,6 +137,7 @@ class KnowledgeController {
     @PostMapping(value = "/chat/live", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     SseEmitter live(@AuthenticationPrincipal AcademicUser user, @PathVariable long courseId,
                     @Valid @RequestBody LiveMessage message, HttpServletResponse response) {
+        response.setCharacterEncoding("UTF-8");
         response.setHeader("Cache-Control", "no-cache, no-transform");
         response.setHeader("X-Accel-Buffering", "no");
         return streams.start(user.id(), courseId, message.requestId(), message.threadId(), message.lastTurn(),

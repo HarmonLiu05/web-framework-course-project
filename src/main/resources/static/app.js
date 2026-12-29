@@ -17,6 +17,35 @@ function h(value) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
 }
 
+let markdownRenderer;
+function renderMarkdown(value) {
+  const text = String(value ?? "");
+  if (!globalThis.markdownit || !globalThis.texmath || !globalThis.katex) {
+    return `<div class="answer-body">${h(text)}</div>`;
+  }
+  if (!markdownRenderer) {
+    markdownRenderer = globalThis.markdownit({ html: false, breaks: true }).disable("image");
+    const validateLink = markdownRenderer.validateLink;
+    markdownRenderer.validateLink = url => !/^data:/i.test(url) && validateLink(url);
+    markdownRenderer.use(globalThis.texmath, { delimiters: ["brackets", "dollars"], engine: globalThis.katex });
+    for (const name of ["math_inline", "math_inline_double", "math_block", "math_block_eqno"]) {
+      const block = name !== "math_inline";
+      markdownRenderer.renderer.rules[name] = (tokens, index) => {
+        const token = tokens[index];
+        try {
+          const math = globalThis.katex.renderToString(token.content, {
+            output: "mathml", displayMode: block, trust: false, maxSize: 12, maxExpand: 500
+          });
+          return block ? `<div class="markdown-math">${math}</div>` : math;
+        } catch {
+          return `<code>${h(token.content)}</code>`;
+        }
+      };
+    }
+  }
+  return `<div class="markdown-content">${markdownRenderer.render(text)}</div>`;
+}
+
 class RequestError extends Error {
   constructor(status, message) {
     super(message);
@@ -479,7 +508,7 @@ function agendaRow(item, courses, showEdit = true) {
         <span class="hint">${h(displayTime(calendarTime(item)))} · ${h(courseName(courses, item.courseId))}</span>
       </div>
       <p class="hint">${h(item.source)}${item.location ? " · " + h(item.location) : ""}</p>
-      ${item.requirements ? `<p>${h(item.requirements)}</p>` : ""}
+      ${item.requirements ? renderMarkdown(item.requirements) : ""}
     </div>
     <div class="row-actions">
       ${item.kind === "EXAM" ? "" : `<button type="button" data-action="complete" data-id="${item.id}">
@@ -782,7 +811,7 @@ async function coursesPage(epoch) {
     <div class="row-body">
       <button class="course-link" data-action="choose-course" data-id="${entry.id}"
         aria-current="${entry.id === course?.id}">${h(entry.name)}</button>
-      ${entry.description ? `<p class="hint">${h(entry.description)}</p>` : ""}
+      ${entry.description ? renderMarkdown(entry.description) : ""}
     </div>
     <div class="row-actions">
       <button data-action="edit-course" data-id="${entry.id}">编辑</button>
@@ -904,6 +933,7 @@ function documentRow(document, base) {
     </div>
     <div class="row-actions">
       ${indexLabel ? `<button data-action="index-file" data-id="${document.id}">${indexLabel}</button>` : ""}
+      ${document.format === "MARKDOWN" ? `<button data-action="preview-markdown" data-id="${document.id}">预览</button>` : ""}
       <a class="button" href="${base}/documents/${document.id}/download">下载</a>
       <button data-action="replace-file" data-id="${document.id}">替换</button>
       <button class="danger" data-action="delete-file" data-id="${document.id}">删除</button>
@@ -912,20 +942,20 @@ function documentRow(document, base) {
 }
 
 function answerMarkup(answer, base) {
-  return `<p class="answer-body">${h(answer.answer)}</p>${answer.sufficient ? `
+  return `${renderMarkdown(answer.answer)}${answer.sufficient ? `
     <div class="citations">
       <h3>引用资料</h3>
       ${answer.citations.map(source => `<details>
         <summary>[${source.number}] ${h(source.documentName)}
           ${source.page ? " · 第 " + source.page + " 页" : ""}
           ${source.section ? " · " + h(source.section) : ""}</summary>
-        <blockquote>${h(source.text)}</blockquote>
+        <blockquote>${renderMarkdown(source.text)}</blockquote>
         <a href="${base}/documents/${source.documentId}/download">下载资料当前版本</a>
       </details>`).join("")}
     </div>` : ""}`;
 }
 
-async function courseReplyStream(response, progress) {
+async function courseReplyStream(response, update) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
   try {
@@ -940,8 +970,12 @@ async function courseReplyStream(response, progress) {
         const type = lines.find(line => line.startsWith("event:"))?.slice(6).trim();
         const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5).replace(/^ /, "")).join("\n");
         if (type === "reply") return JSON.parse(data);
+        if (type === "delta") {
+          update(type, JSON.parse(data).text);
+          continue;
+        }
         const message = data.startsWith('"') ? JSON.parse(data) : data;
-        if (type === "progress") progress(message);
+        if (type === "progress" || type === "reset") update(type, message);
         if (type === "problem") throw new Error(message);
       }
     }
@@ -1029,6 +1063,14 @@ async function knowledgePage(epoch) {
       switch (button.dataset.action) {
         case "upload-file": fileEditor(base, null, embedding, refresh); break;
         case "replace-file": fileEditor(base, document, embedding, refresh); break;
+        case "preview-markdown": {
+          const preview = await api(`${base}/documents/${id}/markdown`);
+          if (epoch !== state.epoch) return;
+          modal(document.name,
+            `${preview.truncated ? '<p class="hint">预览仅显示资料开头，可下载原文查看完整内容。</p>' : ""}
+            <div class="markdown-preview">${renderMarkdown(preview.text)}</div>`, async () => {}, "关闭");
+          break;
+        }
         case "delete-file":
           if (confirm(`删除「${document.name}」及其索引？`)) {
             await jsonWrite("DELETE", `${base}/documents/${id}`);
@@ -1061,12 +1103,13 @@ async function knowledgePage(epoch) {
   let changingThread = false;
   const drawConversation = () => {
     let transcript = conversation.turns.map(turn => `
-      <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(turn.question)}</p></article>
+      <article class="course-chat-user"><strong>你</strong>${renderMarkdown(turn.question)}</article>
       <article class="course-chat-assistant"><strong>课程助手</strong>${answerMarkup(turn.reply, base)}</article>
     `).join("");
     if (pending) transcript += `
-      <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(pending.question)}</p></article>
-      <article class="course-chat-assistant"><strong>课程助手</strong><p id="course-chat-progress" class="hint" role="status">${h(pending.progress)}</p></article>`;
+      <article class="course-chat-user"><strong>你</strong>${renderMarkdown(pending.question)}</article>
+      <article class="course-chat-assistant"><strong>课程助手</strong><p id="course-chat-progress" class="hint" role="status">${h(pending.progress)}</p>
+        <div id="course-chat-draft" class="answer-body"></div></article>`;
     messages.innerHTML = transcript || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
     messages.scrollTop = messages.scrollHeight;
   };
@@ -1150,9 +1193,19 @@ async function knowledgePage(epoch) {
       });
       request.ready = true;
       if (epoch === state.epoch) updateComposer();
-      const next = await courseReplyStream(response, progress => {
-        request.progress = progress;
-        if (epoch === state.epoch) $("#course-chat-progress").textContent = progress;
+      const next = await courseReplyStream(response, (type, text) => {
+        if (epoch !== state.epoch) return;
+        const draft = $("#course-chat-draft");
+        if (type === "progress") {
+          request.progress = text;
+          $("#course-chat-progress").textContent = text;
+        } else if (type === "reset") {
+          draft.replaceChildren();
+        } else {
+          const stickToBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
+          draft.append(document.createTextNode(text));
+          if (stickToBottom) messages.scrollTop = messages.scrollHeight;
+        }
       });
       if (epoch !== state.epoch) return;
       conversation = next;

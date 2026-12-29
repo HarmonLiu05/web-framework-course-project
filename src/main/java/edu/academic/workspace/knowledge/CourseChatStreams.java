@@ -4,8 +4,10 @@ import edu.academic.workspace.common.ApiException;
 import edu.academic.workspace.course.Courses;
 import edu.academic.workspace.knowledge.CourseChats.Chat;
 import java.io.IOException;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -77,6 +79,16 @@ class CourseChatStreams {
         @Override
         public void status(String text) {
             event("progress", text);
+        }
+
+        @Override
+        public void resetDraft() {
+            event("reset", "");
+        }
+
+        @Override
+        public Consumer<String> deltas() {
+            return text -> event("delta", Map.of("text", text));
         }
 
         @Override

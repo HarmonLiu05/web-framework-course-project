@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
@@ -114,19 +115,23 @@ public class AiGateway {
     }
 
     public JsonNode agentAnswerJson(long userId, String instructions, Object content) {
-        return agentJson(userId, instructions, content, false);
+        return agentAnswerJson(userId, instructions, content, null);
+    }
+
+    public JsonNode agentAnswerJson(long userId, String instructions, Object content, Consumer<String> deltas) {
+        return agentJson(userId, instructions, content, false, deltas);
     }
 
     public JsonNode agentVisionJson(long userId, String instructions, Object content) {
-        return agentJson(userId, instructions, content, true);
+        return agentJson(userId, instructions, content, true, null);
     }
 
-    private JsonNode agentJson(long userId, String instructions, Object content, boolean vision) {
+    private JsonNode agentJson(long userId, String instructions, Object content, boolean vision, Consumer<String> deltas) {
         var model = agentModel(userId);
         var body = agentBody(model, vision ? model.vision() : model.chat(), List.of(Map.of("role", "system", "content", instructions),
             Map.of("role", "user", "content", content)));
         body.put("response_format", Map.of("type", "json_object"));
-        return jsonAnswer(post(userId, model.client(), model.host(), model.ownKey(), "/chat/completions", body));
+        return jsonAnswer(agentCompletion(userId, model, body, deltas));
     }
 
     public String agentImageAnswer(long userId, String instructions, Object content) {
@@ -153,17 +158,48 @@ public class AiGateway {
     }
 
     public JsonNode chatWithTools(long userId, List<?> messages, List<?> tools) {
+        return chatWithTools(userId, messages, tools, null);
+    }
+
+    public JsonNode chatWithTools(long userId, List<?> messages, List<?> tools, Consumer<String> deltas) {
         var model = agentModel(userId);
         var body = agentBody(model, model.chat(), messages);
         if (!tools.isEmpty()) {
             body.put("tools", tools);
         }
-        JsonNode message = post(userId, model.client(), model.host(), model.ownKey(), "/chat/completions", body)
+        JsonNode message = agentCompletion(userId, model, body, deltas)
             .path("choices").path(0).path("message");
         if (!message.isObject()) {
             throw invalidResponse();
         }
         return message;
+    }
+
+    private JsonNode agentCompletion(long userId, AgentModel model, Map<String, Object> body, Consumer<String> deltas) {
+        String path = "/chat/completions";
+        if (deltas == null) return post(userId, model.client(), model.host(), model.ownKey(), path, body);
+        body.put("stream", true);
+        body.put("stream_options", Map.of("include_usage", true));
+        JsonNode result = null;
+        try {
+            result = model.client().post().uri(path).contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON).body(body).exchange((request, response) -> {
+                    if (!response.getStatusCode().is2xxSuccessful()) throw providerFailure(response.getStatusCode().value());
+                    var type = response.getHeaders().getContentType();
+                    if (type != null && MediaType.TEXT_EVENT_STREAM.isCompatibleWith(type)) {
+                        return new ModelEventStream().read(response.getBody(), json, deltas);
+                    }
+                    return json.readTree(response.getBody());
+                });
+            if (result == null) throw invalidResponse();
+            return result;
+        } catch (ResourceAccessException ex) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "无法连接 AI 服务或请求超时，请重试。");
+        } catch (RestClientException ex) {
+            throw invalidResponse();
+        } finally {
+            usage.record(userId, model.host(), model.chat(), model.ownKey(), path, result);
+        }
     }
 
     private record AgentModel(RestClient client, String host, String chat, String vision, boolean ownKey) {}
@@ -254,18 +290,22 @@ public class AiGateway {
         } catch (ResourceAccessException ex) {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "无法连接 AI 服务或请求超时，请重试。");
         } catch (RestClientResponseException ex) {
-            String message = switch (ex.getStatusCode().value()) {
-                case 401, 403 -> "AI 服务拒绝了请求，请检查服务密钥和模型权限。";
-                case 429 -> "AI 服务请求受限，请稍后重试。";
-                default -> "AI 服务调用失败，请检查模型配置或稍后重试。";
-            };
-            throw new ApiException(HttpStatus.BAD_GATEWAY, message);
+            throw providerFailure(ex.getStatusCode().value());
         } catch (RestClientException ex) {
             throw invalidResponse();
         } finally {
             usage.record(userId, host, body.get("model").toString(), ownKey, path, response);
         }
         throw invalidResponse();
+    }
+
+    private static ApiException providerFailure(int status) {
+        String message = switch (status) {
+            case 401, 403 -> "AI 服务拒绝了请求，请检查服务密钥和模型权限。";
+            case 429 -> "AI 服务请求受限，请稍后重试。";
+            default -> "AI 服务调用失败，请检查模型配置或稍后重试。";
+        };
+        return new ApiException(HttpStatus.BAD_GATEWAY, message);
     }
 
     private String baseUrl() {

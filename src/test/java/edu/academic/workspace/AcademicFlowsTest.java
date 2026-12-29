@@ -72,6 +72,7 @@ class AcademicFlowsTest {
     private static final String NO_COURSE_EVIDENCE = "数据库系统课件里有没有海洋地理？";
     private static final String COURSE_PROVIDER_ERROR = "数据库系统课件向量服务限流测试";
     private static final ConcurrentLinkedQueue<String> SHARED_COURSE_EVIDENCE = new ConcurrentLinkedQueue<>();
+    private static final CountDownLatch LIVE_CHAT_FINISH = new CountDownLatch(1);
     private static final CountDownLatch LIVE_CHAT_STARTED = new CountDownLatch(1);
     private static final CountDownLatch LIVE_CHAT_RESUME = new CountDownLatch(1);
 
@@ -238,8 +239,15 @@ class AcademicFlowsTest {
         var first = mvc.perform(post(chat + "/live").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
             .content(JSON.writeValueAsString(Map.of("question", "你好", "requestId", UUID.randomUUID(), "consent", true))))
             .andExpect(request().asyncStarted()).andReturn();
+        try {
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(first.getResponse().getContentAsString())
+                .contains("event:delta", "你好，").doesNotContain("event:reply"));
+        } finally {
+            LIVE_CHAT_FINISH.countDown();
+        }
         String events = mvc.perform(asyncDispatch(first)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-        assertThat(events).contains("event:progress", "event:reply");
+        assertThat(events).contains("event:progress", "event:delta", "课程助手", "event:reply")
+            .doesNotContain("internal reasoning");
         var current = tree(mvc.perform(get(chat).session(owner)).andExpect(status().isOk()).andReturn());
         var requestId = UUID.randomUUID();
         var pending = mvc.perform(post(chat + "/live").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
@@ -255,6 +263,26 @@ class AcademicFlowsTest {
         mvc.perform(asyncDispatch(pending)).andExpect(status().isOk()).andExpect(content().string(org.hamcrest.Matchers.not(
             org.hamcrest.Matchers.containsString("event:reply"))));
         mvc.perform(get(chat).session(owner)).andExpect(status().isOk()).andExpect(jsonPath("$.turns.length()").value(1));
+    }
+
+    @Test
+    void liveCourseChatStreamsGroundedAnswerAndKeepsValidatedCitation() throws Exception {
+        var owner = register("live_grounded_owner");
+        String base = "/api/courses/" + course(owner, "公式测试") + "/knowledge";
+        var file = new MockMultipartFile("file", "公式.md", "text/markdown", "# 算法\nUNDO cancels a transaction.".getBytes(StandardCharsets.UTF_8));
+        String document = base + "/documents/" + id(mvc.perform(multipart(base + "/documents").file(file)
+            .session(owner).with(csrf())).andExpect(status().isCreated()).andReturn());
+        index(owner, document, "READY");
+        mvc.perform(get(document + "/markdown").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.text").value("# 算法\nUNDO cancels a transaction."));
+        var reply = mvc.perform(post(base + "/chat/live").session(owner).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content(JSON.writeValueAsString(Map.of("question", "流式查课件 UNDO", "requestId", UUID.randomUUID(), "consent", true))))
+            .andExpect(request().asyncStarted()).andReturn();
+        String stream = mvc.perform(asyncDispatch(reply)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(stream).contains("event:reset", "event:delta", "event:reply", "公式.md");
+        mvc.perform(get(base + "/chat").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.turns[0].reply.citations[0].number").value(1))
+            .andExpect(jsonPath("$.turns[0].reply.citations[0].documentName").value("公式.md"));
     }
 
     private JsonNode chat(MockHttpSession user, String path, String question, JsonNode current) throws Exception {
@@ -309,7 +337,11 @@ class AcademicFlowsTest {
             .andExpect(jsonPath("$.citations[0].page").value(1));
         mvc.perform(put(modelPath + "/platform").session(owner).with(csrf())).andExpect(status().isNoContent());
         ask(owner, base, "What is UNDO?").andExpect(jsonPath("$.answer").value("platform answer [1]"));
-        ask(owner, base, "海洋地理").andExpect(jsonPath("$.sufficient").value(false));
+        ask(owner, base, "海洋地理").andExpect(jsonPath("$.sufficient").value(false))
+            .andExpect(jsonPath("$.answer").value("通用解答，未引用当前课件。\n\n这是根据通用知识给出的回答。"))
+            .andExpect(jsonPath("$.citations.length()").value(0));
+        ask(owner, base, "UNDO 无效引用").andExpect(jsonPath("$.citations.length()").value(0))
+            .andExpect(jsonPath("$.answer").value("通用解答，未引用当前课件。\n\n这是根据通用知识给出的回答。"));
         ask(owner, "/api/courses/" + secondCourse + "/knowledge", "What is UNDO?")
             .andExpect(jsonPath("$.sufficient").value(false));
 
@@ -820,7 +852,17 @@ class AcademicFlowsTest {
             String latest = messages.get(messages.size() - 1).path("content").asText();
             if (request.path("tools").toString().contains("search_course_knowledge")) {
                 switch (latest) {
-                    case "你好" -> answer(exchange, "你好，可以问我课件内容。");
+                    case "你好" -> {
+                        if (request.path("stream").asBoolean()) {
+                            streamChat(exchange, List.of(Map.of("reasoning_content", "internal reasoning", "content", "你好，"),
+                                Map.of("content", "我是课程助手。")), LIVE_CHAT_FINISH);
+                        } else {
+                            answer(exchange, "你好，可以问我课件内容。");
+                        }
+                    }
+                    case "流式查课件 UNDO" -> streamChat(exchange, List.of(
+                        toolDelta("live-grounded", "search_course_knowledge", "{\"query\":"),
+                        toolDelta(null, null, "\"流式课件依据 UNDO\"}")));
                     case "等待停止的请求" -> {
                         LIVE_CHAT_STARTED.countDown();
                         try {
@@ -876,6 +918,11 @@ class AcademicFlowsTest {
         String response;
         if (message.asText().contains("\"sources\"")) {
             JsonNode knowledgeRequest = JSON.readTree(message.asText());
+            if ("流式课件依据 UNDO".equals(knowledgeRequest.path("question").asText())) {
+                streamChat(exchange, List.of(Map.of("content", "{\"answer\":\"课件说明"),
+                    Map.of("content", " UNDO 的作用 [1]\",\"citations\":[1]}")));
+                return;
+            }
             if (SHARED_COURSE_QUESTION.equals(knowledgeRequest.path("question").asText())) {
                 SHARED_COURSE_EVIDENCE.add(message.asText());
             }
@@ -890,7 +937,10 @@ class AcademicFlowsTest {
                 }
                 return;
             }
-            response = "{\"answer\":\"" + (personal ? "personal" : "platform") + " answer [1]\",\"citations\":[1]}";
+            response = "{\"answer\":\"" + (personal ? "personal" : "platform") + " answer [1]\",\"citations\":["
+                + ("UNDO 无效引用".equals(knowledgeRequest.path("question").asText()) ? 999 : 1) + "]}";
+        } else if (request.path("messages").path(0).path("content").asText().startsWith("用通用知识回答")) {
+            response = "这是根据通用知识给出的回答。";
         } else if ("Bearer test-agent-key".equals(exchange.getRequestHeaders().getFirst("Authorization"))
             && message.path(1).path("image_url").path("url").asText("").startsWith("data:image/png;base64,")) {
             if (request.path("response_format").isMissingNode()) {
@@ -913,6 +963,44 @@ class AcademicFlowsTest {
             response = "{\"answer\":\"See the source [1].\",\"citations\":[1]}";
         }
         send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", response)))));
+    }
+
+    private static Map<String, Object> toolDelta(String id, String name, String arguments) {
+        var function = new java.util.LinkedHashMap<String, Object>();
+        if (name != null) function.put("name", name);
+        function.put("arguments", arguments);
+        var tool = new java.util.LinkedHashMap<String, Object>();
+        tool.put("index", 0);
+        if (id != null) tool.put("id", id);
+        tool.put("function", function);
+        return Map.of("tool_calls", List.of(tool));
+    }
+
+    private static void streamChat(HttpExchange exchange, List<? extends Map<String, ?>> deltas) throws IOException {
+        streamChat(exchange, deltas, null);
+    }
+
+    private static void streamChat(HttpExchange exchange, List<? extends Map<String, ?>> deltas,
+                                   CountDownLatch beforeFinish) throws IOException {
+        try (exchange) {
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            var body = exchange.getResponseBody();
+            for (var delta : deltas) {
+                String event = JSON.writeValueAsString(Map.of("choices", List.of(Map.of("index", 0, "delta", delta))));
+                body.write(("data: " + event + "\n\n").getBytes(StandardCharsets.UTF_8));
+                body.flush();
+            }
+            if (beforeFinish != null) {
+                try {
+                    beforeFinish.await(8, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
+            body.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     private static boolean naturalToolReply(HttpExchange exchange, JsonNode messages) throws IOException {
