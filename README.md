@@ -1,4 +1,6 @@
+## 部署
 
+Windows 本机启动、Cloudflare Tunnel 公网发布、验收与回滚见 [部署手册](docs/deployment.md)。
 
 ## 课程知识库向量服务
 
