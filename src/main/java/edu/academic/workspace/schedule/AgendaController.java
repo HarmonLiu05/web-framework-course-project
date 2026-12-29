@@ -3,7 +3,9 @@ package edu.academic.workspace.schedule;
 import edu.academic.workspace.identity.AcademicUser;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
+import java.time.LocalDate;
 import java.util.List;
+import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -17,10 +19,29 @@ class AgendaController {
 
     private final Agenda agenda;
     private final NoticeExtraction extraction;
+    private final WeeklySchedules weekly;
 
-    AgendaController(Agenda agenda, NoticeExtraction extraction) {
+    AgendaController(Agenda agenda, NoticeExtraction extraction, WeeklySchedules weekly) {
         this.agenda = agenda;
         this.extraction = extraction;
+        this.weekly = weekly;
+    }
+
+    @GetMapping("/weekly")
+    List<WeeklySchedules.Rule> weekly(@AuthenticationPrincipal AcademicUser user) {
+        return weekly.list(user.id());
+    }
+
+    @GetMapping("/weekly/occurrences")
+    List<WeeklySchedules.Occurrence> occurrences(@AuthenticationPrincipal AcademicUser user,
+                                                 @RequestParam LocalDate from, @RequestParam LocalDate through) {
+        return weekly.between(user.id(), from, through);
+    }
+
+    @PostMapping("/weekly/{id}/stop")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void stopWeekly(@AuthenticationPrincipal AcademicUser user, @PathVariable UUID id) {
+        weekly.stop(user.id(), id);
     }
 
     @GetMapping("/items")

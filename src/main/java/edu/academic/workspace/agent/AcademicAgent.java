@@ -14,6 +14,7 @@ import edu.academic.workspace.identity.Accounts;
 import edu.academic.workspace.infrastructure.ai.AiGateway;
 import edu.academic.workspace.knowledge.KnowledgeAnswers;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -30,7 +31,7 @@ public class AcademicAgent {
         "^(?:(今天|今日|明天|本周|这周|下周|最近|未来七天|未来7天|已逾期|逾期)\\s*(?:的)?\\s*)?(?:ddl|待办|截止事项|考试日程)$",
         Pattern.CASE_INSENSITIVE);
     private static final Pattern CONFIRM = Pattern.compile("^(?:请)?(?:确认(?:添加|保存|录入)|就这样(?:添加|保存)|好的[，, ]*(?:添加|保存)吧)[。！! ]*$");
-    private static final String HELP = "可以直接问我这周要交什么、总结刚发的 PDF，或为实验设置提醒。也可以发「文件」「工作区」或「新对话」。";
+    private static final String HELP = "可以直接问我这周要交什么、总结刚发的 PDF，添加每周日程，或发「一分钟后提醒我吃饭」。也可以发「文件」「工作区」或「新对话」。";
     private static final String MODEL_FAILED = "AI 暂时无法完成这次请求。你可以发送「本周DDL」或「工作区」直接查询。";
     private static final TypeReference<List<DeadlineTool.Entry>> DEADLINE_CONTEXT = new TypeReference<>() {};
     private static final TypeReference<List<ToolRun>> TOOL_TRACE = new TypeReference<>() {};
@@ -45,18 +46,23 @@ public class AcademicAgent {
     private final WorkspaceFiles files;
     private final AcademicTools tools;
     private final AgentNotices notices;
+    private final AgentWeeklySchedules weekly;
+    private final AgentPersonalReminders personalReminders;
     private final AiGateway ai;
     private final ObjectMapper json;
     private final Accounts accounts;
     private final Clock clock;
 
     AcademicAgent(AgentWorkspaces workspaces, DeadlineTool deadlines, WorkspaceFiles files, AcademicTools tools,
-                  AgentNotices notices, AiGateway ai, ObjectMapper json, Accounts accounts, Clock clock) {
+                  AgentNotices notices, AgentWeeklySchedules weekly, AgentPersonalReminders personalReminders,
+                  AiGateway ai, ObjectMapper json, Accounts accounts, Clock clock) {
         this.workspaces = workspaces;
         this.deadlines = deadlines;
         this.files = files;
         this.tools = tools;
         this.notices = notices;
+        this.weekly = weekly;
+        this.personalReminders = personalReminders;
         this.ai = ai;
         this.json = json;
         this.accounts = accounts;
@@ -73,6 +79,7 @@ public class AcademicAgent {
     }
 
     public String onText(long userId, UUID connection, String sender, UUID eventId, String input, FileSender fileSender) {
+        Instant receivedAt = clock.instant();
         String text = input.strip();
         var account = workspaces.boundTo(userId, connection, sender);
         if (account.isEmpty()) {
@@ -86,7 +93,7 @@ public class AcademicAgent {
         if (previous.isPresent()) {
             return previous.get();
         }
-        Result result = resolve(workspace, eventId, text, fileSender);
+        Result result = resolve(workspace, eventId, text, fileSender, receivedAt);
         List<ToolRun> trace = result.runs();
         if (trace.isEmpty() && result.tool() != null) {
             trace = List.of(new ToolRun(result.tool(), ToolStatus.SUCCESS, null));
@@ -103,7 +110,7 @@ public class AcademicAgent {
         return true;
     }
 
-    private Result resolve(Workspace workspace, UUID eventId, String text, FileSender fileSender) {
+    private Result resolve(Workspace workspace, UUID eventId, String text, FileSender fileSender, Instant receivedAt) {
         if (text.equals("帮助") || text.equals("学业测试")) {
             return new Result(HELP, null);
         }
@@ -114,6 +121,10 @@ public class AcademicAgent {
             return new Result(recentToolReport(workspace), null);
         }
         if (CONFIRM.matcher(text).matches()) {
+            if (notices.pending(workspace).isEmpty()) {
+                var result = weekly.handle(workspace, text, true);
+                if (result != null) return result;
+            }
             try {
                 var item = notices.confirm(workspace);
                 return new Result("已添加到学业日程。\n" + item.title(), "confirm_notice_draft");
@@ -165,6 +176,10 @@ public class AcademicAgent {
             var result = deadlines.list(workspace.userId(), period);
             return withReferences(result.asText(), DeadlineTool.NAME, result.items());
         }
+        var weeklyResult = weekly.handle(workspace, text, false);
+        if (weeklyResult != null) return weeklyResult;
+        var reminderResult = personalReminders.handle(workspace, eventId, text, receivedAt);
+        if (reminderResult != null) return reminderResult;
         if (!workspace.modelConsent() || !ai.agentAvailable(workspace.userId())) {
             return new Result("自然语言工具需要 AI 授权和可用模型。可在网页的「微信 Agent」查看状态。"
                 + "也可以发「本周DDL」「文件」或「工作区」。", null);

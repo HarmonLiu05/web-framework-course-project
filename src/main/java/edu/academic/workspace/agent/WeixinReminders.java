@@ -2,13 +2,18 @@ package edu.academic.workspace.agent;
 
 import edu.academic.workspace.common.ApiException;
 import edu.academic.workspace.identity.Accounts;
+import edu.academic.workspace.schedule.WeeklySchedules;
 import edu.academic.workspace.weixin.WeixinAccounts;
 import edu.academic.workspace.weixin.WeixinCredentialCipher;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -20,6 +25,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class WeixinReminders {
     public enum State { PENDING, SENDING, ACCEPTED, WAITING_CONTEXT, UNCONFIRMED, CANCELLED }
+    private static final DateTimeFormatter WEEKLY_TIME = DateTimeFormatter.ofPattern("MM月dd日 HH:mm VV");
     record Reminder(UUID id, String message, Instant dueAt, State state) {}
     public record Candidate(UUID id, String sender, String message, State state, String context, UUID revision) {}
 
@@ -28,13 +34,16 @@ public class WeixinReminders {
     private final Accounts accounts;
     private final Clock clock;
     private final WeixinCredentialCipher cipher;
+    private final WeeklySchedules weekly;
 
-    WeixinReminders(JdbcClient db, WeixinAccounts weixin, Accounts accounts, Clock clock, WeixinCredentialCipher cipher) {
+    WeixinReminders(JdbcClient db, WeixinAccounts weixin, Accounts accounts, Clock clock, WeixinCredentialCipher cipher,
+                    WeeklySchedules weekly) {
         this.db = db;
         this.weixin = weixin;
         this.accounts = accounts;
         this.clock = clock;
         this.cipher = cipher;
+        this.weekly = weekly;
     }
 
     @Transactional
@@ -107,8 +116,14 @@ public class WeixinReminders {
         }
     }
 
+    @Transactional
     public List<Candidate> due(WeixinAccounts.Connection connection) {
         OffsetDateTime now = now();
+        enqueueWeekly(connection, now);
+        db.sql("""
+            UPDATE agent_reminder SET status = 'CANCELLED'
+            WHERE user_id = ? AND connection_id = ? AND expires_at <= ? AND status IN ('PENDING', 'WAITING_CONTEXT')
+            """).params(connection.userId(), connection.id(), now).update();
         db.sql("""
             UPDATE agent_reminder SET status = 'UNCONFIRMED'
             WHERE user_id = ? AND connection_id = ? AND status = 'SENDING' AND attempted_at < ?
@@ -118,10 +133,11 @@ public class WeixinReminders {
             FROM agent_reminder r JOIN weixin_account w ON w.user_id = r.user_id AND w.sender = r.sender
                 AND w.connection_id = r.connection_id
             WHERE r.user_id = ? AND r.connection_id = ? AND r.due_at <= ?
+                AND (r.expires_at IS NULL OR r.expires_at > ?)
                 AND (r.status = 'PENDING' OR (r.status = 'WAITING_CONTEXT' AND w.context_revision IS NOT NULL
                 AND (r.context_revision IS NULL OR r.context_revision <> w.context_revision)))
             ORDER BY r.due_at, r.id LIMIT 8
-            """).params(connection.userId(), connection.id(), now).query((rs, row) -> {
+            """).params(connection.userId(), connection.id(), now, now).query((rs, row) -> {
                 byte[] encrypted = rs.getBytes(5);
                 String context = encrypted == null ? null : cipher.open(connection.userId(), connection.id(),
                     WeixinAccounts.CONTEXT_TOKEN, encrypted);
@@ -130,12 +146,48 @@ public class WeixinReminders {
             }).list();
     }
 
+    private void enqueueWeekly(WeixinAccounts.Connection connection, OffsetDateTime now) {
+        long userId = connection.userId();
+        var earliest = now.toLocalDate().minusDays(1);
+        var latest = now.toLocalDate().plusDays(2);
+        if (weekly.forReminders(userId, connection.id(), earliest, latest).isEmpty()) return;
+        db.sql("SELECT id FROM app_user WHERE id = ? FOR UPDATE").param(userId).query(Long.class).single();
+        if (weixin.find(userId).filter(connection::equals).isEmpty()) return;
+        Instant current = now.toInstant();
+        for (var rule : weekly.forReminders(userId, connection.id(), earliest, latest)) {
+            ZoneId zone = ZoneId.of(rule.zoneId());
+            var lastDate = current.plus(1, ChronoUnit.DAYS).atZone(zone).toLocalDate();
+            var firstDate = current.minus(5, ChronoUnit.MINUTES).atZone(zone).toLocalDate();
+            for (var date = rule.firstOnOrAfter(firstDate);
+                 !date.isAfter(rule.lastDate()) && !date.isAfter(lastDate); date = date.plusWeeks(1)) {
+                Instant start = rule.startOn(date);
+                if (start == null) continue;
+                Instant due = start.minus(rule.leadMinutes(), ChronoUnit.MINUTES);
+                Instant expires = rule.leadMinutes() == 0 ? start.plus(5, ChronoUnit.MINUTES) : start;
+                if (due.isAfter(current) || !current.isBefore(expires)) continue;
+                UUID id = UUID.nameUUIDFromBytes(("weekly:" + rule.id() + ":" + date).getBytes(StandardCharsets.UTF_8));
+                String localTime = WEEKLY_TIME.format(start.atZone(zone));
+                db.sql("""
+                    INSERT INTO agent_reminder(id, user_id, sender, message_text, due_at, status, connection_id,
+                        weekly_schedule_id, expires_at)
+                    SELECT ?, ?, ?, ?, ?, 'PENDING', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM agent_reminder WHERE id = ?)
+                    """).param(id).param(userId).param(connection.sender()).param(rule.title() + " · " + localTime)
+                    .param(due.atOffset(ZoneOffset.UTC)).param(connection.id()).param(rule.id())
+                    .param(expires.atOffset(ZoneOffset.UTC)).param(id).update();
+            }
+        }
+    }
+
     public boolean claim(WeixinAccounts.Connection connection, Candidate candidate) {
         return db.sql("""
             UPDATE agent_reminder r SET status = 'SENDING', attempted_at = ?, context_revision = ?
-            WHERE id = ? AND user_id = ? AND connection_id = ? AND status = ? AND EXISTS (SELECT 1 FROM weixin_account w
-                WHERE w.user_id = r.user_id AND w.connection_id = r.connection_id AND w.sender = r.sender)
+            WHERE id = ? AND user_id = ? AND connection_id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)
+            AND (status <> 'WAITING_CONTEXT' OR (context_revision IS DISTINCT FROM ? AND ? IS NOT NULL))
+            AND EXISTS (SELECT 1 FROM weixin_account w
+                WHERE w.user_id = r.user_id AND w.connection_id = r.connection_id AND w.sender = r.sender
+                    AND w.context_revision IS NOT DISTINCT FROM ?)
             """).params(now(), candidate.revision(), candidate.id(), connection.userId(), connection.id(), candidate.state().name())
+            .param(now()).param(candidate.revision()).param(candidate.revision()).param(candidate.revision())
             .update() == 1;
     }
 

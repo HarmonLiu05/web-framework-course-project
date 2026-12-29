@@ -182,9 +182,9 @@ function options(values, selected) {
   ).join("");
 }
 
-function zonedParts(date) {
+function zonedParts(date, zoneId = state.profile.zoneId) {
   return Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
-    timeZone: state.profile.zoneId, year: "numeric", month: "2-digit", day: "2-digit",
+    timeZone: zoneId, year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", hourCycle: "h23"
   }).formatToParts(new Date(date)).map(part => [part.type, part.value]));
 }
@@ -594,12 +594,14 @@ function weekEvents(entries, courses) {
     groupEnd = entry.minute + 34;
   }
   return groups.flatMap(group => group.flatMap((column, index) => column.map(({ item, key, minute, time }) => {
-    const type = kinds[item.kind];
+    const repeating = item.kind === "WEEKLY";
+    const type = repeating ? "每周重复" : kinds[item.kind];
     const course = courseName(courses, item.courseId);
-    const label = `${time} ${item.kind === "EXAM" ? "开始" : "截止"} · ${type} · ${item.title} · ${course}${
+    const label = `${time} ${repeating || item.kind === "EXAM" ? "开始" : "截止"} · ${type} · ${item.title} · ${course}${
       item.completed ? " · 已完成" : item.overdue ? " · 逾期" : ""}`;
     return `<button type="button" class="week-event ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}"
-      data-action="open-item" data-id="${item.id}" aria-label="${key} ${h(label)}" title="${h(label)}"
+      data-action="${repeating ? "open-weekly" : "open-item"}" data-id="${h(item.id)}"
+      ${repeating ? `data-start="${h(item.startsAt)}"` : ""} aria-label="${key} ${h(label)}" title="${h(label)}"
       style="--start-hour:${minute / 60};--column:${index};--columns:${group.length}">
       <span class="week-event-time">${time}</span><span class="week-event-title">${h(item.title)}</span></button>`;
   }))).join("");
@@ -633,31 +635,63 @@ function weekCalendar(days, today, selected, byDay, courses) {
   </section>`;
 }
 
+const weeklyDays = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"];
+
+function weeklySummary(rule) {
+  const weekday = weekdays[weeklyDays.indexOf(rule.day)];
+  return `每周${weekday} ${rule.startTime.slice(0, 5)} · ${rule.durationMinutes} 分钟 · ${rule.zoneId}`;
+}
+
+function weeklyDetails(rule, occurrence, courses) {
+  const { year, month, day } = zonedParts(new Date(), rule.zoneId);
+  const stopped = rule.stoppedAt || `${year}-${month}-${day}` > rule.lastDate;
+  const reminder = rule.leadMinutes == null ? "未设微信提醒" : !rule.reminderConnected ? "微信提醒已停用"
+    : rule.leadMinutes === 0 ? "开始时提醒" : `提前 ${rule.leadMinutes} 分钟提醒`;
+  modal(rule.title, `
+    ${occurrence ? `<p>${h(displayTime(occurrence.startsAt))} 至 ${h(displayTime(occurrence.endsAt))}</p>` : ""}
+    <p>${h(weeklySummary(rule))}</p>
+    <p>${h(rule.firstDate)} 至 ${h(rule.lastDate)} · ${h(courseName(courses, rule.courseId))}</p>
+    <p>${h(reminder)}${rule.stoppedAt ? " · 已停止" : ""}</p>
+    ${stopped ? "" : '<p class="hint">停止后，未来的日程和未投递的提醒将取消。</p>'}`, async () => {
+      if (stopped) return;
+      await jsonWrite("POST", `/api/schedule/weekly/${rule.id}/stop`);
+      return () => render();
+    }, stopped ? "关闭" : "停止重复");
+}
+
 async function schedulePage(epoch) {
-  const [items, courses, ai] = await Promise.all([api("/api/schedule/items"), api("/api/courses"), api("/api/ai")]);
+  const [items, courses, ai, weekly] = await Promise.all([
+    api("/api/schedule/items"), api("/api/courses"), api("/api/ai"), api("/api/schedule/weekly")
+  ]);
   if (epoch !== state.epoch) return;
   state.ai = ai;
   state.selectedDay ??= localInput(new Date()).slice(0, 10);
   view.innerHTML = pageHead("学业日程", `显示时区 ${state.profile.zoneId}`,
-    '<button data-action="import">导入通知</button><button class="primary" data-action="add-item">新增事项</button>') +
+    '<button data-action="manage-weekly">重复日程</button><button data-action="import">导入通知</button>' +
+    '<button class="primary" data-action="add-item">新增事项</button>') +
     `<div id="agenda-content" class="schedule-layout">
       <aside class="panel schedule-sidebar" aria-label="月份与筛选">
         <div id="schedule-month"></div>
         <div class="schedule-filters">
-          <label>类型<select id="kind-filter">${options([["", "全部类型"], ...Object.entries(kinds)], "")}</select></label>
+          <label>类型<select id="kind-filter">${options([["", "全部类型"], ...Object.entries(kinds), ["WEEKLY", "每周重复"]], "")}</select></label>
           <label>课程<select id="course-filter">${options([["", "全部课程"], ["none", "未关联课程"],
             ...courses.map(course => [course.id, course.name])], "")}</select></label>
         </div>
       </aside>
       <div id="schedule-week" class="section-stack"></div>
     </div>`;
-  const timed = items.filter(calendarTime).map(item => {
-    const [key, time] = localInput(calendarTime(item)).split("T");
+  const timeEntry = (item, instant) => {
+    const [key, time] = localInput(instant).split("T");
     const minute = Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
     return { item, key, time, minute };
-  });
+  };
+  const timed = items.filter(calendarTime).map(item => timeEntry(item, calendarTime(item)));
+  let occurrences = [];
+  let range;
+  let updateVersion = 0;
 
-  const update = (focusTarget) => {
+  const update = async (focusTarget) => {
+    const version = ++updateVersion;
     const today = localInput(new Date()).slice(0, 10);
     const kind = $("#kind-filter").value;
     const course = $("#course-filter").value;
@@ -667,13 +701,28 @@ async function schedulePage(epoch) {
     const date = new Date(`${selected}T00:00:00Z`);
     const weekStart = shiftDay(selected, -((date.getUTCDay() + 6) % 7));
     const days = Array.from({ length: 7 }, (_, index) => shiftDay(weekStart, index));
+    const month = date.getUTCMonth();
+    if (weekly.length) {
+      const firstOfMonth = dayKey(new Date(Date.UTC(date.getUTCFullYear(), month, 1)));
+      const lastOfMonth = dayKey(new Date(Date.UTC(date.getUTCFullYear(), month + 1, 0)));
+      const from = firstOfMonth < weekStart ? firstOfMonth : weekStart;
+      const through = lastOfMonth > days.at(-1) ? lastOfMonth : days.at(-1);
+      const query = `from=${from}&through=${through}`;
+      if (range !== query) {
+        const found = await api(`/api/schedule/weekly/occurrences?${query}`);
+        if (epoch !== state.epoch || version !== updateVersion) return;
+        occurrences = found;
+        range = query;
+      }
+    }
     const byDay = new Map();
-    for (const entry of timed) {
+    const repeated = occurrences.map(occurrence => timeEntry(
+      { ...occurrence, id: occurrence.ruleId, kind: "WEEKLY" }, occurrence.startsAt));
+    for (const entry of [...timed, ...repeated]) {
       if (!matches(entry.item)) continue;
       if (!byDay.has(entry.key)) byDay.set(entry.key, []);
       byDay.get(entry.key).push(entry);
     }
-    const month = date.getUTCMonth();
     $("#schedule-month").innerHTML = `<div class="panel-head"><h2>${date.getUTCFullYear()} 年 ${month + 1} 月</h2>
       <div class="controls calendar-controls">
         <button type="button" data-action="prev-month" aria-label="上个月">‹</button>
@@ -712,7 +761,7 @@ async function schedulePage(epoch) {
     }
   };
 
-  $("#kind-filter").onchange = $("#course-filter").onchange = () => update();
+  $("#kind-filter").onchange = $("#course-filter").onchange = () => update().catch(failure => notify(failure.message));
   const handleAction = async event => {
     const button = event.target.closest("[data-action]");
     if (!button) return;
@@ -722,12 +771,12 @@ async function schedulePage(epoch) {
       switch (action) {
         case "today":
           state.selectedDay = localInput(new Date()).slice(0, 10);
-          update(action);
+          await update(action);
           break;
         case "prev-week":
         case "next-week":
           state.selectedDay = shiftDay(state.selectedDay, action === "prev-week" ? -7 : 7);
-          update(action);
+          await update(action);
           break;
         case "prev-month":
         case "next-month": {
@@ -735,10 +784,24 @@ async function schedulePage(epoch) {
           const date = new Date(`${state.selectedDay}T00:00:00Z`);
           date.setUTCMonth(date.getUTCMonth() + direction, 1);
           state.selectedDay = dayKey(date);
-          update(action);
+          await update(action);
           break;
         }
-        case "select-day": state.selectedDay = button.dataset.day; update(action); break;
+        case "select-day": state.selectedDay = button.dataset.day; await update(action); break;
+        case "manage-weekly":
+          modal("重复日程", weekly.length ? `<div class="weekly-rule-list">${weekly.map(rule => `<div class="row">
+            <div><strong>${h(rule.title)}</strong><p class="hint">${h(weeklySummary(rule))} · 至 ${h(rule.lastDate)}
+              ${rule.stoppedAt ? " · 已停止" : ""}</p></div>
+            <button type="button" data-action="open-weekly" data-id="${h(rule.id)}">详情</button></div>`).join("")}</div>`
+            : empty("暂无重复日程。可在微信 Agent 中添加。"), () => {}, "关闭");
+          if ($(".weekly-rule-list")) $(".weekly-rule-list").onclick = handleAction;
+          break;
+        case "open-weekly": {
+          const rule = weekly.find(entry => entry.id === button.dataset.id);
+          const occurrence = occurrences.find(entry => entry.ruleId === rule?.id && entry.startsAt === button.dataset.start);
+          if (rule) weeklyDetails(rule, occurrence, courses);
+          break;
+        }
         case "add-item": itemEditor(courses, null, null); break;
         case "import": importNotice(courses); break;
         case "open-item":
@@ -766,7 +829,7 @@ async function schedulePage(epoch) {
     }
   };
   view.onclick = handleAction;
-  update();
+  await update();
 }
 
 function itemEditor(courses, item, imported) {

@@ -62,6 +62,8 @@ public class WeixinAccounts {
                 UPDATE agent_reminder SET connection_id = ?, context_revision = NULL
                 WHERE user_id = ? AND connection_id = ? AND status IN ('PENDING', 'WAITING_CONTEXT')
                 """).params(id, userId, previous.id()).update();
+            db.sql("UPDATE weekly_schedule SET connection_id = ? WHERE user_id = ? AND connection_id = ?")
+                .params(id, userId, previous.id()).update();
         } else {
             cancelPending(userId);
         }
@@ -115,6 +117,8 @@ public class WeixinAccounts {
     }
 
     private void cancelPending(long userId) {
+        db.sql("UPDATE weekly_schedule SET connection_id = NULL WHERE user_id = ? AND connection_id IS NOT NULL")
+            .param(userId).update();
         db.sql("""
             UPDATE agent_reminder SET status = 'CANCELLED'
             WHERE user_id = ? AND status IN ('PENDING', 'WAITING_CONTEXT')

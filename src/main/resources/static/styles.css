@@ -185,6 +185,7 @@ small, .hint, .muted { color: var(--muted); font-size: .89rem; line-height: 1.55
 .week-event.lab { --event-ink: #244f70; --event-bg: #e6f1fb; --event-line: #3978a7; }
 .week-event.exam { --event-ink: #52376f; --event-bg: #eee6f8; --event-line: #8056a5; }
 .week-event.other { --event-ink: #5b471e; --event-bg: #faf0d8; --event-line: #a77a28; }
+.week-event.weekly { --event-ink: #215950; --event-bg: #dcf3eb; --event-line: #3e8779; }
 .week-event.late { --event-ink: #913d34; --event-bg: #fae8e7; --event-line: #aa534d; }
 .week-event.done { --event-ink: #52667a; --event-bg: #edf2f5; --event-line: #8496a5; }
 .week-event.done .week-event-title { text-decoration: line-through; }

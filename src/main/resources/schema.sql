@@ -193,3 +193,34 @@ CREATE TABLE IF NOT EXISTS ai_usage_event (
 );
 CREATE INDEX IF NOT EXISTS ai_usage_event_user ON ai_usage_event(user_id, created_at);
 ALTER TABLE agent_reminder ADD COLUMN IF NOT EXISTS connection_id UUID;
+
+CREATE TABLE IF NOT EXISTS weekly_schedule (
+    id UUID PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+    course_id BIGINT REFERENCES course(id) ON DELETE SET NULL,
+    title VARCHAR(200) NOT NULL,
+    day_of_week SMALLINT NOT NULL CHECK (day_of_week BETWEEN 1 AND 7),
+    start_time TIME NOT NULL,
+    duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 1 AND 1440),
+    first_date DATE NOT NULL,
+    last_date DATE NOT NULL CHECK (last_date >= first_date),
+    zone_id VARCHAR(80) NOT NULL,
+    lead_minutes INTEGER CHECK (lead_minutes BETWEEN 0 AND 1440),
+    connection_id UUID,
+    stopped_at TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX IF NOT EXISTS weekly_schedule_owner ON weekly_schedule(user_id);
+CREATE INDEX IF NOT EXISTS weekly_schedule_connection ON weekly_schedule(user_id, connection_id, last_date);
+
+CREATE TABLE IF NOT EXISTS agent_weekly_draft (
+    user_id BIGINT PRIMARY KEY REFERENCES agent_workspace(user_id) ON DELETE CASCADE,
+    thread_id UUID NOT NULL,
+    connection_id UUID NOT NULL,
+    draft_id UUID NOT NULL,
+    draft_json CLOB NOT NULL,
+    confirmed BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+ALTER TABLE agent_reminder ADD COLUMN IF NOT EXISTS weekly_schedule_id UUID REFERENCES weekly_schedule(id) ON DELETE CASCADE;
+ALTER TABLE agent_reminder ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE;
+CREATE INDEX IF NOT EXISTS agent_reminder_weekly ON agent_reminder(weekly_schedule_id, status);

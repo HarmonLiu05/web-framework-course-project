@@ -127,13 +127,17 @@ class MultiWeixinIsolationTest {
         incoming("1", "owner-2@im.wechat", "foreign-context", "foreign", "明天DDL");
         incoming("1", "owner-1@im.wechat", "a-context", "event-2", "读文件 shared.txt");
         incoming("2", "owner-2@im.wechat", "b-context", "event-2", "读文件 shared.txt");
-        UUID reminderA = reminder(alpha, "ALPHA-only reminder");
+        incoming("1", "owner-1@im.wechat", "a-context", "personal-1", "一分钟后提醒我ALPHA-only reminder");
+        await().atMost(Duration.ofSeconds(8)).untilAsserted(() ->
+            assertThat(db.sql("SELECT id FROM agent_reminder WHERE user_id = ? AND message_text = ?")
+                .params(alphaId, "ALPHA-only reminder").query(UUID.class).list()).hasSize(1));
+        UUID reminderA = db.sql("SELECT id FROM agent_reminder WHERE user_id = ?").param(alphaId).query(UUID.class).single();
         UUID reminderB = reminder(bravo, "BRAVO-only reminder");
         mvc.perform(delete(BASE + "/reminders/" + reminderA).session(bravo).with(csrf())).andExpect(status().isNotFound());
         db.sql("UPDATE agent_reminder SET due_at = ? WHERE id IN (?, ?)")
             .params(OffsetDateTime.now().minusSeconds(1), reminderA, reminderB).update();
 
-        await().atMost(Duration.ofSeconds(12)).untilAsserted(() -> assertThat(OUTBOUND).hasSize(6));
+        await().atMost(Duration.ofSeconds(12)).untilAsserted(() -> assertThat(OUTBOUND).hasSize(7));
         assertThat(OUTBOUND).allSatisfy(delivery -> {
             String owner = delivery.account().equals("1") ? "ALPHA" : "BRAVO";
             String unrelated = owner.equals("ALPHA") ? "BRAVO" : "ALPHA";
@@ -142,9 +146,10 @@ class MultiWeixinIsolationTest {
             assertThat(delivery.text()).contains(owner + "-only").doesNotContain(unrelated + "-only");
         });
         for (String number : List.of("1", "2")) {
-            assertThat(OUTBOUND.stream().filter(message -> message.account().equals(number))).hasSize(3);
+            assertThat(OUTBOUND.stream().filter(message -> message.account().equals(number))).hasSize(number.equals("1") ? 4 : 3);
         }
-        assertThat(OUTBOUND.stream().filter(delivery -> delivery.text().contains("reminder"))).hasSize(2);
+        assertThat(OUTBOUND.stream().filter(delivery -> delivery.text().startsWith("学业提醒")
+            && delivery.text().contains("reminder"))).hasSize(2);
         assertThat(tree(mvc.perform(get(BASE).session(alpha)).andReturn()).path("turns").toString())
             .contains("ALPHA-only").doesNotContain("BRAVO-only");
         assertThat(tree(mvc.perform(get(BASE).session(bravo)).andReturn()).path("turns").toString())
