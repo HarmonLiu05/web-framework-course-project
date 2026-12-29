@@ -221,6 +221,7 @@ small, .hint, .muted { color: var(--muted); font-size: .89rem; line-height: 1.55
   line-height: 1.28; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .week-event.compact { padding-inline: 4px; }
 .week-event.compact .week-event-title { font-size: .68rem; line-height: 1.34; }
+.week-event.compact:hover, .week-event.compact:focus-visible { width: calc(100% - 2px); }
 
 .day-agenda-mobile { display: none; }
 .day-strip {
@@ -275,6 +276,18 @@ dialog { border: 1px solid var(--line); border-radius: 14px; color: var(--ink); 
   width: min(calc(100% - 1.4rem), 610px); max-height: 88svh; box-shadow: 0 24px 80px #172b3d50; }
 dialog::backdrop { background: #12243584; }
 .dialog-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
+.overlap-dialog { width: min(calc(100% - 1.4rem), 500px); }
+.overlap-lead { margin-bottom: .8rem; color: var(--muted); font-size: .9rem; line-height: 1.6; }
+.overlap-list { display: grid; gap: .5rem; margin: 0 0 1.1rem; padding: 0; list-style: none;
+  max-height: min(40vh, 18rem); overflow: auto; }
+.overlap-list li { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: start; gap: .75rem;
+  padding: .62rem .72rem; border: 1px solid var(--line); border-radius: 9px; background: #f7fafb; }
+.overlap-period { color: var(--accent-strong); font-size: .79rem; font-weight: 700; line-height: 1.5;
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+.overlap-copy { display: grid; gap: .12rem; min-width: 0; }
+.overlap-copy strong { font-size: .88rem; line-height: 1.45; overflow-wrap: anywhere; }
+.overlap-copy small { color: var(--muted); font-size: .77rem; line-height: 1.4; }
+.overlap-actions { gap: .55rem; }
 .toast { position: fixed; right: 1.2rem; bottom: 1rem; max-width: min(420px,90vw); z-index: 5;
   background: var(--navy); color: white; padding: .7rem .95rem; border-radius: 9px; line-height: 1.5; }
 

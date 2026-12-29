@@ -146,6 +146,7 @@ function modal(title, content, submit, submitLabel = "保存") {
     errorText(error);
     try {
       const afterClose = await submit(new FormData(form));
+      if (afterClose === false) return;
       dialog.close();
       if (typeof afterClose === "function") await afterClose();
     } catch (failure) {
@@ -584,15 +585,16 @@ function clockLabel(minutes) {
   return `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
 }
 
+function localPoint(value) {
+  const [key, time] = value.split("T");
+  return { key, time, minute: Number(time.slice(0, 2)) * 60 + Number(time.slice(3)) };
+}
+
 function occurrenceEntries(occurrences) {
-  const parse = value => {
-    const [key, time] = value.split("T");
-    return { key, time, minute: Number(time.slice(0, 2)) * 60 + Number(time.slice(3)) };
-  };
   return occurrences.flatMap(occurrence => {
     const item = { ...occurrence, id: occurrence.ruleId, kind: "WEEKLY" };
-    const start = parse(localInput(occurrence.startsAt));
-    const end = parse(localInput(occurrence.endsAt));
+    const start = localPoint(localInput(occurrence.startsAt));
+    const end = localPoint(localInput(occurrence.endsAt));
     if (end.key > start.key) {
       const parts = [{ item, key: start.key, time: start.time, minute: start.minute, endMinute: 24 * 60 }];
       if (end.minute > 0) parts.push({ item, key: end.key, time: "00:00", minute: 0, endMinute: end.minute, continued: true });
@@ -660,6 +662,75 @@ function positionWeekEvents(root) {
     event.style.setProperty("--column", event.dataset.column);
     event.style.setProperty("--columns", event.dataset.columns);
   }
+}
+
+async function conflictingEntries(input, excludedId, items, courses) {
+  const local = input.kind === "EXAM" ? input.startsAt : input.dueAt;
+  if (!local) return [];
+  const point = localPoint(local);
+  const start = point.minute;
+  const end = start + MIN_EVENT_MINUTES;
+  const conflicts = [];
+  for (const other of items) {
+    if (other.id === excludedId || other.kind === "WEEKLY") continue;
+    const instant = calendarTime(other);
+    if (!instant) continue;
+    const otherPoint = localPoint(localInput(instant));
+    if (otherPoint.key !== point.key || otherPoint.minute >= end
+      || start >= otherPoint.minute + MIN_EVENT_MINUTES) continue;
+    conflicts.push({
+      title: other.title, type: kinds[other.kind], course: courseName(courses, other.courseId), time: otherPoint.minute,
+      period: `${otherPoint.time} ${other.kind === "EXAM" ? "开始" : "截止"}`
+    });
+  }
+  const occurrences = await api(`/api/schedule/weekly/occurrences?from=${shiftDay(point.key, -1)}&through=${point.key}`);
+  for (const entry of occurrenceEntries(occurrences)) {
+    if (entry.key !== point.key) continue;
+    const otherEnd = Math.max(entry.endMinute, entry.minute + MIN_EVENT_MINUTES);
+    if (entry.minute >= end || start >= otherEnd) continue;
+    conflicts.push({
+      title: entry.item.title, type: "每周课程", course: courseName(courses, entry.item.courseId), time: entry.minute,
+      period: `${entry.time}–${clockLabel(entry.endMinute)}`
+    });
+  }
+  return conflicts.sort((left, right) => left.time - right.time || left.title.localeCompare(right.title));
+}
+
+function confirmOverlap(conflicts) {
+  const rows = conflicts.map(conflict => `<li>
+    <span class="overlap-period">${h(conflict.period)}</span>
+    <span class="overlap-copy"><strong>${h(conflict.title)}</strong><small>${h(conflict.type)} · ${h(conflict.course)}</small></span>
+  </li>`).join("");
+  return new Promise(resolve => {
+    const prompt = document.createElement("dialog");
+    prompt.className = "overlap-dialog";
+    prompt.setAttribute("aria-labelledby", "overlap-title");
+    prompt.innerHTML = `<div class="dialog-head"><h2 id="overlap-title">日程时间重叠</h2>
+        <button type="button" class="quiet" data-overlap-cancel aria-label="关闭重叠提示">关闭</button></div>
+      <p class="overlap-lead">这个时间与下列日程在日历中重叠。你可以取消后调整时间，或仍然保存并同时显示。</p>
+      <ul class="overlap-list">${rows}</ul>
+      <div class="actions overlap-actions"><button type="button" data-overlap-cancel>取消操作</button>
+        <button type="button" class="primary" data-overlap-confirm>仍然保存并同时显示</button></div>`;
+    document.body.append(prompt);
+    let settled = false;
+    const finish = choice => {
+      if (settled) return;
+      settled = true;
+      prompt.close();
+      prompt.remove();
+      resolve(choice);
+    };
+    prompt.addEventListener("cancel", event => {
+      event.preventDefault();
+      finish(false);
+    });
+    for (const button of prompt.querySelectorAll("[data-overlap-cancel]")) {
+      button.addEventListener("click", () => finish(false));
+    }
+    prompt.querySelector("[data-overlap-confirm]").addEventListener("click", () => finish(true));
+    prompt.showModal();
+    prompt.querySelector(".overlap-actions [data-overlap-cancel]").focus();
+  });
 }
 
 function dayAgenda(days, today, selected, byDay, courses) {
@@ -924,13 +995,13 @@ async function schedulePage(epoch) {
           if (rule) weeklyDetails(rule, occurrence, courses);
           break;
         }
-        case "add-item": itemEditor(courses, null, null); break;
-        case "import": importNotice(courses); break;
+        case "add-item": itemEditor(courses, null, null, items); break;
+        case "import": importNotice(courses, items); break;
         case "open-item":
-          modal("日程详情", agendaRow(item, courses, false), () => () => itemEditor(courses, item, null), "编辑");
+          modal("日程详情", agendaRow(item, courses, false), () => () => itemEditor(courses, item, null, items), "编辑");
           $("#dialog-body .row").onclick = handleAction;
           break;
-        case "edit-item": itemEditor(courses, item, null); break;
+        case "edit-item": itemEditor(courses, item, null, items); break;
         case "complete":
           button.disabled = true;
           await jsonWrite("PATCH", `/api/schedule/items/${item.id}/completion`, { completed: !item.completed });
@@ -954,7 +1025,7 @@ async function schedulePage(epoch) {
   await update();
 }
 
-function itemEditor(courses, item, imported) {
+function itemEditor(courses, item, imported, scheduledItems = []) {
   const draft = imported?.draft;
   const guessed = courses.find(course => course.name.trim().toLowerCase() === draft?.courseName?.trim().toLowerCase());
   const courseId = item?.courseId ?? guessed?.id ?? "";
@@ -987,6 +1058,12 @@ function itemEditor(courses, item, imported) {
     input.startsAt = input.startsAt || null;
     input.dueAt = input.dueAt || null;
     input.submissionId = submissionId;
+    const originalTime = item ? localInput(calendarTime(item)) : null;
+    const nextTime = input.kind === "EXAM" ? input.startsAt : input.dueAt;
+    if (nextTime && nextTime !== originalTime) {
+      const conflicts = await conflictingEntries(input, item?.id, scheduledItems, courses);
+      if (conflicts.length && !(await confirmOverlap(conflicts))) return false;
+    }
     const path = "/api/schedule/items" + (item ? "/" + item.id : "");
     const method = item ? "PUT" : "POST";
     let saved;
@@ -1002,7 +1079,7 @@ function itemEditor(courses, item, imported) {
   }, imported ? "确认并保存" : "保存");
 }
 
-function importNotice(courses) {
+function importNotice(courses, scheduledItems = []) {
   if (!state.ai?.available) {
     notify("AI 服务尚未配置。可以通过「新增事项」手动录入通知。");
     return;
@@ -1022,7 +1099,7 @@ function importNotice(courses) {
     if (!hasImage) data.delete("screenshot");
     if (!hasText) data.delete("text");
     const draft = await jsonWrite("POST", "/api/schedule/extract", data);
-    return () => itemEditor(courses, null, { source, draft });
+    return () => itemEditor(courses, null, { source, draft }, scheduledItems);
   }, "提取字段");
 }
 
