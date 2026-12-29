@@ -32,6 +32,7 @@ class AcademicTools {
     private static final Pattern RECENT_FILE = Pattern.compile("刚发|刚传|刚上传|最新|最近|最后一|上一份|刚才");
     static final String SEARCH_COURSE = "search_course_materials";
     static final String REMIND = "remind_deadline";
+    static final String CREATE_SCHEDULE = "create_schedule";
     static final String EXTRACT = "extract_notice_draft";
     static final String AMEND = "amend_notice_draft";
     static final String READ_IMAGE = "read_workspace_image";
@@ -91,7 +92,15 @@ class AcademicTools {
             definition(REMIND, "应用户明确要求，为已查到的具体日程创建微信提醒。",
                 Map.of("id", Map.of("type", "integer", "description", "list_deadlines 返回的日程 id"),
                     "minutes_before", Map.of("type", "integer", "minimum", 0, "maximum", 525600,
-                        "description", "提前的分钟数，半小时=30，一小时=60")), List.of("id", "minutes_before"))));
+                        "description", "提前的分钟数，半小时=30，一小时=60")), List.of("id", "minutes_before")),
+            definition(CREATE_SCHEDULE, "应用户明确要求，直接保存一条非重复日程。多条日程逐条调用。",
+                Map.of("title", string("事项标题"),
+                    "kind", Map.of("type", "string", "enum", List.of("ASSIGNMENT", "LAB", "EXAM", "OTHER")),
+                    "course", string("用户指定的课程全名，可省略"),
+                    "starts_at", string("账号时区内的开始时间 YYYY-MM-DDTHH:mm，考试必填"),
+                    "due_at", string("账号时区内的截止或区间结束时间 YYYY-MM-DDTHH:mm。只有一个时刻的普通事项可只传 starts_at"),
+                    "location", string("用户指定的地点，可省略"),
+                    "requirements", string("用户指定的要求或备注，可省略")), List.of("title", "kind"))));
         if (recentImage) {
             tools.add(definition(EXTRACT, "从刚收到的通知截图提取日程草稿，不保存日程。", Map.of(), List.of()));
         }
@@ -138,7 +147,8 @@ class AcademicTools {
         return new Output(Map.of("name", file.entry().name()), List.of(), "已发回原件「" + file.entry().name() + "」。");
     }
 
-    Output execute(Workspace workspace, UUID event, String question, String tool, JsonNode args, Set<Long> referencedIds) {
+    Output execute(Workspace workspace, UUID event, String question, String tool, JsonNode args, Set<Long> referencedIds,
+                   boolean scheduleRequested) {
         long userId = workspace.userId();
         if (args == null || !args.isObject()) throw invalid();
         return switch (tool) {
@@ -155,10 +165,50 @@ class AcademicTools {
             case READ_FILE -> read(userId, args);
             case SEARCH_COURSE -> search(workspace, question, args);
             case REMIND -> remind(workspace, event, question, args, referencedIds);
+            case CREATE_SCHEDULE -> createSchedule(workspace, event, args, scheduleRequested);
             case EXTRACT -> extract(workspace, event, question, args);
             case AMEND -> amend(workspace, question, args);
             default -> throw invalid();
         };
+    }
+
+    private Output createSchedule(Workspace workspace, UUID event, JsonNode args, boolean scheduleRequested) {
+        if (!scheduleRequested) throw ApiException.badRequest("请先明确告诉我需要添加日程。");
+        allow(args, "title", "kind", "course", "starts_at", "due_at", "location", "requirements");
+        String title = required(args, "title", 200);
+        var kind = Agenda.Kind.valueOf(required(args, "kind", 16));
+        var start = scheduleTime(args, "starts_at");
+        var due = scheduleTime(args, "due_at");
+        if ((kind == Agenda.Kind.EXAM && start == null) || (start == null && due == null)) {
+            throw ApiException.badRequest("请给出事项的具体日期和时间，考试需要开始时间。");
+        }
+        if (start != null && due != null && !due.isAfter(start)) {
+            throw ApiException.badRequest("结束或截止时间必须晚于开始时间。");
+        }
+        if (kind != Agenda.Kind.EXAM && due == null) due = start;
+        String courseName = optional(args, "course", 100);
+        Long courseId = null;
+        if (!courseName.isEmpty()) {
+            var matches = courses.list(workspace.userId()).stream()
+                .filter(course -> normalized(course.name()).equals(normalized(courseName))).toList();
+            if (matches.size() != 1) throw ApiException.badRequest("请核对要绑定的课程全名。");
+            courseId = matches.getFirst().id();
+        }
+        var calendarTime = kind == Agenda.Kind.EXAM ? start : due;
+        // Use Agenda's duplicate identity so retries work even if the model changes call IDs or order.
+        UUID submission = UUID.nameUUIDFromBytes((workspace.accountKey() + ":schedule:" + event + ":" + kind
+            + ":" + courseId + ":" + calendarTime + ":" + title.toLowerCase(Locale.ROOT)).getBytes(StandardCharsets.UTF_8));
+        return new Output(agenda.create(workspace.userId(), new Agenda.Input(courseId, title, kind, "微信 Agent",
+            due, start, optional(args, "location", 200), optional(args, "requirements", 4000), submission, false)));
+    }
+
+    private static LocalDateTime scheduleTime(JsonNode args, String field) {
+        String value = optional(args, field, 25);
+        try {
+            return value.isEmpty() ? null : LocalDateTime.parse(value);
+        } catch (DateTimeParseException e) {
+            throw ApiException.badRequest("日期和时间请输入 YYYY-MM-DDTHH:mm，并使用账号时区。");
+        }
     }
 
     private Output read(long userId, JsonNode args) {

@@ -22,11 +22,13 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -72,6 +74,8 @@ class AcademicFlowsTest {
     private static final String SHARED_COURSE_QUESTION = "数据库系统课件里，UNDO 是什么？";
     private static final String NO_COURSE_EVIDENCE = "数据库系统课件里有没有海洋地理？";
     private static final String COURSE_PROVIDER_ERROR = "数据库系统课件向量服务限流测试";
+    private static final String LUNCH_REQUEST = "建立日程 周三周四中午12-1点吃午饭";
+    private static final String LUNCH_CLARIFICATION = "只加本周这两天，不重复";
     private static final ConcurrentLinkedQueue<String> SHARED_COURSE_EVIDENCE = new ConcurrentLinkedQueue<>();
     private static final CountDownLatch LIVE_CHAT_FINISH = new CountDownLatch(1);
     private static final CountDownLatch LIVE_CHAT_STARTED = new CountDownLatch(1);
@@ -640,6 +644,59 @@ class AcademicFlowsTest {
     }
 
     @Test
+    void weixinCreatesSeparateSchedulesAfterClarifyingAndDeduplicatesRetries() throws Exception {
+        var owner = register("weixin_schedule_owner");
+        var other = register("weixin_schedule_other");
+        var connection = bindWeixin(owner, "schedule-weixin");
+        var otherConnection = bindWeixin(other, "schedule-weixin-other");
+        grantAgentConsent(owner);
+        grantAgentConsent(other);
+        var zone = ZoneId.of("Asia/Tokyo");
+        db.sql("UPDATE app_user SET zone_id = ? WHERE id = ?").params(zone.getId(), connection.userId()).update();
+        var wednesday = LocalDate.now(zone).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).plusDays(2);
+
+        assertThat(talk(connection, UUID.randomUUID(), LUNCH_REQUEST)).contains("本周两天", "每周重复");
+        mvc.perform(get("/api/schedule/items").session(owner)).andExpect(jsonPath("$.length()").value(0));
+        UUID event = UUID.randomUUID();
+        assertThat(talk(connection, event, LUNCH_CLARIFICATION)).isEqualTo("已保存 2 条日程");
+        assertThat(talk(connection, event, LUNCH_CLARIFICATION)).isEqualTo("已保存 2 条日程");
+        // Simulate creation succeeding before the Agent could record its answer.
+        db.sql("DELETE FROM agent_turn WHERE user_id = ? AND event_id = ?").params(connection.userId(), event).update();
+        assertThat(talk(connection, event, LUNCH_CLARIFICATION)).isEqualTo("已保存 2 条日程");
+
+        var items = tree(mvc.perform(get("/api/schedule/items").session(owner)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.length()").value(2)).andReturn());
+        for (int index = 0; index < 2; index++) {
+            var item = items.get(index);
+            var day = wednesday.plusDays(1 - index);
+            assertThat(item.path("title").asText()).isEqualTo("吃午饭");
+            assertThat(item.path("kind").asText()).isEqualTo("OTHER");
+            assertThat(item.path("startsAt").asText()).isEqualTo(day.atTime(12, 0).atZone(zone).toInstant().toString());
+            assertThat(item.path("dueAt").asText()).isEqualTo(day.atTime(13, 0).atZone(zone).toInstant().toString());
+        }
+        assertThat(talk(otherConnection, UUID.randomUUID(), LUNCH_CLARIFICATION)).contains("明确告诉我需要添加");
+        mvc.perform(get("/api/schedule/items").session(other)).andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
+    void weixinScheduleToolRequiresIntentAndResolvesCoursesForTheBoundAccount() throws Exception {
+        var owner = register("schedule_course_owner");
+        var other = register("schedule_course_other");
+        var connection = bindWeixin(owner, "schedule-course-weixin");
+        grantAgentConsent(owner);
+        assertThat(talk(connection, UUID.randomUUID(), "明天中午做实验")).contains("明确告诉我需要添加");
+        assertThat(talk(connection, UUID.randomUUID(), "不要添加日程 明天中午做实验")).contains("明确告诉我需要添加");
+        course(other, "操作系统");
+        String request = "添加日程 操作系统实验2030年1月2日12点";
+        assertThat(talk(connection, UUID.randomUUID(), request)).contains("核对要绑定的课程");
+        long ownedCourse = course(owner, "操作系统");
+        assertThat(talk(connection, UUID.randomUUID(), request)).isEqualTo("已保存 1 条日程");
+        mvc.perform(get("/api/schedule/items").session(owner)).andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].courseId").value(ownedCourse)).andExpect(jsonPath("$[0].kind").value("LAB"));
+        mvc.perform(get("/api/schedule/items").session(other)).andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
     void weixinKeepsMultipleToolOutcomesWithoutReplayingFileText() throws Exception {
         var user = register("tool_trace_owner");
         var connection = bindWeixin(user, "tool-trace-weixin");
@@ -930,6 +987,7 @@ class AcademicFlowsTest {
                 callTool(exchange, "send_workspace_file", Map.of("name", "report.txt"));
                 return;
             }
+            if (request.path("tools").toString().contains("\"create_schedule\"") && scheduleToolReply(exchange, messages)) return;
             if (naturalToolReply(exchange, messages)) return;
             if (messages.get(messages.size() - 1).path("content").asText().equals("检查普通对话是否包含文件正文")) {
                 String answer = messages.toString().contains("网页上传的实验要求") ? "发现文件正文" : "普通对话没有加载文件正文";
@@ -999,6 +1057,47 @@ class AcademicFlowsTest {
             response = "{\"answer\":\"See the source [1].\",\"citations\":[1]}";
         }
         send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("content", response)))));
+    }
+
+    private static boolean scheduleToolReply(HttpExchange exchange, JsonNode messages) throws IOException {
+        String question = "";
+        var outcomes = new ArrayList<JsonNode>();
+        for (var message : messages) {
+            switch (message.path("role").asText()) {
+                case "user" -> question = message.path("content").asText();
+                case "tool" -> outcomes.add(JSON.readTree(message.path("content").asText()));
+                default -> { }
+            }
+        }
+        switch (question) {
+            case LUNCH_REQUEST -> answer(exchange, "是只加本周两天，还是每周重复？");
+            case LUNCH_CLARIFICATION, "明天中午做实验", "不要添加日程 明天中午做实验", "添加日程 操作系统实验2030年1月2日12点" -> {
+                if (!outcomes.isEmpty()) {
+                    var errors = outcomes.stream().filter(outcome -> outcome.has("error")).toList();
+                    answer(exchange, errors.isEmpty() && outcomes.stream().allMatch(outcome -> outcome.has("id"))
+                        ? "已保存 " + outcomes.size() + " 条日程" : errors.toString());
+                } else if (question.equals(LUNCH_CLARIFICATION)) {
+                    var localTime = Pattern.compile("当前本地时间 (\\d{4}-\\d{2}-\\d{2})T")
+                        .matcher(messages.path(0).path("content").asText());
+                    if (!localTime.find()) throw new IOException("Missing local date in Agent prompt");
+                    var wednesday = LocalDate.parse(localTime.group(1))
+                        .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).plusDays(2);
+                    var calls = new ArrayList<Map<String, ?>>();
+                    for (int day = 0; day < 2; day++) {
+                        var date = wednesday.plusDays(day);
+                        calls.add(Map.of("id", "schedule-" + UUID.randomUUID(), "type", "function",
+                            "function", Map.of("name", "create_schedule", "arguments", JSON.writeValueAsString(Map.of(
+                                "title", "吃午饭", "kind", "OTHER", "starts_at", date + "T12:00", "due_at", date + "T13:00")))));
+                    }
+                    send(exchange, Map.of("choices", List.of(Map.of("message", Map.of("tool_calls", calls)))));
+                } else {
+                    callTool(exchange, "create_schedule", Map.of("title", "操作系统实验", "kind", "LAB",
+                        "course", "操作系统", "due_at", "2030-01-02T12:00"));
+                }
+            }
+            default -> { return false; }
+        }
+        return true;
     }
 
     private static Map<String, Object> toolDelta(String id, String name, String arguments) {
