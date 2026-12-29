@@ -3,8 +3,7 @@ const view = $("#view");
 const dialog = $("#dialog");
 const state = {
   profile: null, csrf: null, ai: null, epoch: 0, selectedDay: null,
-  chapterCourse: null, knowledgeCourse: null, poll: null, toast: null,
-  knowledgeWrites: new Map(), closeKnowledgeEditor: null
+  chapterCourse: null, knowledgeCourse: null, poll: null, toast: null
 };
 const kinds = { ASSIGNMENT: "作业", LAB: "实验", EXAM: "考试", OTHER: "其他" };
 const chapterStates = { NOT_STARTED: "未学习", IN_PROGRESS: "学习中", COMPLETED: "已完成" };
@@ -61,7 +60,7 @@ function errorText(element, message) {
   element.textContent = message || "";
 }
 
-function modal(title, content, submit, submitLabel = "保存", isCurrent = () => true) {
+function modal(title, content, submit, submitLabel = "保存") {
   $("#dialog-title").textContent = title;
   $("#dialog-body").innerHTML = content;
   const error = $("#dialog-error");
@@ -70,30 +69,22 @@ function modal(title, content, submit, submitLabel = "保存", isCurrent = () =>
   errorText(error);
   button.textContent = submitLabel;
   button.disabled = false;
-  const ownsDialog = () => form.onsubmit === onSubmit;
-  const close = () => {
-    if (ownsDialog() && dialog.open) dialog.close();
-  };
-  const onSubmit = async event => {
+  form.onsubmit = async event => {
     event.preventDefault();
     button.disabled = true;
     errorText(error);
     try {
       const afterClose = await submit(new FormData(form));
-      if (isCurrent()) close();
+      dialog.close();
       if (typeof afterClose === "function") await afterClose();
     } catch (failure) {
-      if (isCurrent()) {
-        if (ownsDialog() && dialog.open) errorText(error, failure.message);
-        else notify(failure.message);
-      }
+      if (dialog.open) errorText(error, failure.message);
+      else notify(failure.message);
     } finally {
-      if (ownsDialog() && isCurrent()) button.disabled = false;
+      button.disabled = false;
     }
   };
-  form.onsubmit = onSubmit;
   if (!dialog.open) dialog.showModal();
-  return close;
 }
 
 $("#dialog-close").onclick = $("#dialog-cancel").onclick = () => dialog.close();
@@ -146,11 +137,9 @@ function calendarTime(item) {
 function showAuth() {
   state.epoch++;
   clearTimeout(state.poll);
-  closeKnowledgeEditor();
   if (dialog.open) dialog.close();
   state.profile = null;
   state.ai = null;
-  state.knowledgeWrites = new Map();
   adminView.page = 0;
   adminView.userId = "";
   state.chapterCourse = state.knowledgeCourse = state.selectedDay = null;
@@ -233,7 +222,6 @@ function navigate(route) {
 async function render() {
   if (!state.profile) return;
   clearTimeout(state.poll);
-  closeKnowledgeEditor();
   const epoch = ++state.epoch;
   const hash = location.hash.slice(1);
   const route = routes.has(hash) && (hash !== "admin" || state.profile.admin) ? hash : "home";
@@ -963,21 +951,6 @@ async function courseReplyStream(response, progress) {
   }
 }
 
-function closeKnowledgeEditor() {
-  state.closeKnowledgeEditor?.();
-  state.closeKnowledgeEditor = null;
-}
-
-function trackKnowledgeWrite(writes, path, result) {
-  // Returning to a course waits for its pending writes before reading that resource.
-  const pending = Promise.allSettled([writes.get(path), result]);
-  writes.set(path, pending);
-  pending.then(() => {
-    if (writes.get(path) === pending) writes.delete(path);
-  });
-  return result;
-}
-
 async function knowledgePage(epoch) {
   const [courses, { embedding, answer }] = await Promise.all([api("/api/courses"), api("/api/ai/knowledge")]);
   const canAsk = answer.available;
@@ -989,6 +962,12 @@ async function knowledgePage(epoch) {
       panel("课程资料", empty("先创建课程，再上传该课程的资料。"));
     return;
   }
+  const base = `/api/courses/${course.id}/knowledge`;
+  let [documents, conversation, threads] = await Promise.all([
+    api(base + "/documents"), api(base + "/chat"), api(base + "/chat/threads")
+  ]);
+  if (epoch !== state.epoch) return;
+
   view.innerHTML = pageHead("课程知识库", "",
     '<button class="primary" data-action="upload-file">上传资料</button>') +
     `<div class="page-filters">
@@ -997,10 +976,10 @@ async function knowledgePage(epoch) {
     <div class="knowledge-layout">
       <aside class="knowledge-sidebar">
         ${panel("课程对话", '<div id="course-chat-threads" class="course-chat-threads"></div>', '<button type="button" id="new-course-chat">新对话</button>')}
-        ${panel("课程资料", '<div id="document-status" class="panel-body" aria-live="polite" hidden></div><div id="document-list" aria-live="polite"></div>')}
+        ${panel("课程资料", '<div id="document-list" aria-live="polite"></div>')}
       </aside>
       <section class="panel ask-panel course-chat-panel">
-        <div class="panel-head"><h2>课程助手</h2><span class="hint" id="knowledge-course-name"></span></div>
+        <div class="panel-head"><h2>课程助手</h2><span class="hint">${h(course.name)}</span></div>
         <div id="course-chat-messages" class="course-chat-messages" role="log" aria-label="课程对话"></div>
         <form class="panel-body form-stack course-chat-composer" id="ask-form">
           ${embedding.available ? "" : '<p class="notice">课程知识库的向量服务尚未配置，课件检索暂不可用。</p>'}
@@ -1018,9 +997,59 @@ async function knowledgePage(epoch) {
         </form>
       </section>
     </div>`;
-  const selector = $("#knowledge-course");
-  const documentStatus = $("#document-status");
-  const documentList = $("#document-list");
+  $("#knowledge-course").onchange = event => { state.knowledgeCourse = Number(event.target.value); render(); };
+
+  const draw = () => {
+    $("#document-list").innerHTML = documents.map(document => documentRow(document, base)).join("") ||
+      empty("还没有资料。支持文本型 PDF、TXT 和 Markdown。");
+  };
+  const refresh = async () => {
+    clearTimeout(state.poll);
+    try {
+      const latest = await api(base + "/documents");
+      if (epoch !== state.epoch) return;
+      documents = latest;
+      draw();
+    } catch (failure) {
+      if (epoch === state.epoch) notify(failure.message);
+    }
+    queuePoll();
+  };
+  const queuePoll = () => {
+    if (epoch === state.epoch && documents.some(document => document.state === "INDEXING")) {
+      state.poll = setTimeout(refresh, 1800);
+    }
+  };
+  view.onclick = async event => {
+    const button = event.target.closest("[data-action]");
+    if (!button) return;
+    const id = Number(button.dataset.id);
+    const document = documents.find(entry => entry.id === id);
+    try {
+      switch (button.dataset.action) {
+        case "upload-file": fileEditor(base, null, embedding, refresh); break;
+        case "replace-file": fileEditor(base, document, embedding, refresh); break;
+        case "delete-file":
+          if (confirm(`删除「${document.name}」及其索引？`)) {
+            await jsonWrite("DELETE", `${base}/documents/${id}`);
+            await refresh();
+          }
+          break;
+        case "index-file":
+          if (!embedding.available) {
+            notify("课程知识库的向量服务尚未配置。");
+          } else if (confirm(`将「${document.name}」解析后的文本发送至 ${embedding.provider} 建立索引？`)) {
+            button.disabled = true;
+            await jsonWrite("POST", `${base}/documents/${id}/index`, { consent: true });
+            await refresh();
+          }
+          break;
+      }
+    } catch (failure) {
+      button.disabled = false;
+      notify(failure.message);
+    }
+  };
   const form = $("#ask-form");
   const submit = $("#send-course-chat");
   const stop = $("#stop-course-chat");
@@ -1028,254 +1057,135 @@ async function knowledgePage(epoch) {
   const output = $("#course-chat-status");
   const messages = $("#course-chat-messages");
   const threadList = $("#course-chat-threads");
-  const writes = state.knowledgeWrites;
-  let selection = 0;
-
-  function selectCourse(courseId) {
-    clearTimeout(state.poll);
-    closeKnowledgeEditor();
-    state.knowledgeCourse = courseId;
-    const selected = ++selection;
-    const isCurrent = () => epoch === state.epoch && selected === selection;
-    const base = `/api/courses/${courseId}/knowledge`;
-    const documentsPath = base + "/documents";
-    const chatPath = base + "/chat";
-    const writeDocuments = result => trackKnowledgeWrite(writes, documentsPath, result);
-    let documents = [];
-    let documentRequest = 0;
-    let conversation = null;
-    let threads = [];
-    $("#knowledge-course-name").textContent = courses.find(item => item.id === courseId)?.name ?? "";
-
-    function loadError(container, failure, retry) {
-      if (failure.status === 401) {
-        state.csrf = null;
-        showAuth();
-      } else {
-        container.innerHTML = `<p class="error" role="alert">${h(failure.message)}</p>
-          <p><button type="button">重试</button></p>`;
-        $("button", container).onclick = () => retry();
-      }
-    }
-
-    async function refreshDocuments(showLoading = true) {
-      if (!isCurrent()) return;
-      clearTimeout(state.poll);
-      const request = ++documentRequest;
-      const isLatest = () => isCurrent() && request === documentRequest;
-      if (showLoading) {
-        documentStatus.hidden = false;
-        documentStatus.innerHTML = '<p class="hint" role="status">正在加载课程资料…</p>';
-      }
-      try {
-        const pending = writes.get(documentsPath);
-        if (pending) await pending;
-        if (!isLatest()) return;
-        const latest = await api(documentsPath);
-        if (!isLatest()) return;
-        documents = latest;
-        documentList.innerHTML = documents.map(document => documentRow(document, base)).join("") ||
-          empty("还没有资料。支持文本型 PDF、TXT 和 Markdown。");
-        documentStatus.hidden = true;
-        if (documents.some(document => document.state === "INDEXING")) {
-          state.poll = setTimeout(() => refreshDocuments(false), 1800);
-        }
-      } catch (failure) {
-        if (isLatest()) {
-          documentStatus.hidden = false;
-          loadError(documentStatus, failure, refreshDocuments);
-        }
-      }
-    }
-
-    view.onclick = async event => {
-      const button = event.target.closest("[data-action]");
-      if (!button || !isCurrent()) return;
-      const action = button.dataset.action;
-      const id = Number(button.dataset.id);
-      const document = documents.find(entry => entry.id === id);
-      if (action === "upload-file" || (action === "replace-file" && document)) {
-        state.closeKnowledgeEditor = fileEditor(base, document, embedding, writeDocuments, refreshDocuments, isCurrent);
-        return;
-      }
-      if (!document) return;
-      try {
-        if (action === "delete-file" && confirm(`删除「${document.name}」及其索引？`)) {
-          await writeDocuments(jsonWrite("DELETE", `${documentsPath}/${id}`));
-          await refreshDocuments();
-        } else if (action === "index-file") {
-          if (!embedding.available) {
-            notify("课程知识库的向量服务尚未配置。");
-          } else if (confirm(`将「${document.name}」解析后的文本发送至 ${embedding.provider} 建立索引？`)) {
-            button.disabled = true;
-            await writeDocuments(jsonWrite("POST", `${documentsPath}/${id}/index`, { consent: true }));
-            await refreshDocuments();
-          }
-        }
-      } catch (failure) {
-        if (!isCurrent()) return;
-        button.disabled = false;
-        notify(failure.message);
-      }
-    };
-
-    let pending = null;
-    let changingThread = false;
-    const drawConversation = () => {
-      let transcript = conversation.turns.map(turn => `
-        <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(turn.question)}</p></article>
-        <article class="course-chat-assistant"><strong>课程助手</strong>${answerMarkup(turn.reply, base)}</article>
-      `).join("");
-      if (pending) transcript += `
-        <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(pending.question)}</p></article>
-        <article class="course-chat-assistant"><strong>课程助手</strong><p id="course-chat-progress" class="hint" role="status">${h(pending.progress)}</p></article>`;
-      messages.innerHTML = transcript || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
-      messages.scrollTop = messages.scrollHeight;
-    };
-    const drawThreads = () => {
-      const busy = Boolean(pending) || changingThread;
-      threadList.innerHTML = threads.map(thread =>
-        `<button type="button" data-chat-thread="${h(thread.id)}" aria-current="${thread.id === conversation?.threadId ? "true" : "false"}" ${busy ? "disabled" : ""}>${h(thread.title)}</button>`
-      ).join("") || empty("暂无对话记录。");
-    };
-    const updateComposer = () => {
-      submit.disabled = !canAsk || !conversation || Boolean(pending) || changingThread;
-      submit.hidden = Boolean(pending);
-      stop.hidden = !pending;
-      stop.disabled = !pending?.ready || pending.stopping;
-      startChat.disabled = !conversation || Boolean(pending) || changingThread;
-      drawThreads();
-    };
-    const selectChat = async thread => {
-      if (!isCurrent() || !conversation || pending || changingThread) return;
-      changingThread = true;
-      updateComposer();
-      try {
-        const next = await trackKnowledgeWrite(writes, chatPath, thread
-          ? jsonWrite("PUT", base + "/chat/threads/" + encodeURIComponent(thread))
-          : jsonWrite("POST", base + "/chat/new"));
-        if (!isCurrent()) return;
-        conversation = next;
-        form.elements.question.value = "";
-        output.replaceChildren();
-        drawConversation();
-      } catch (failure) {
-        if (isCurrent()) notify(failure.message);
-      } finally {
-        changingThread = false;
-        if (isCurrent()) updateComposer();
-      }
-    };
-    startChat.onclick = () => selectChat(null);
-    threadList.onclick = event => {
-      const thread = event.target.closest("[data-chat-thread]");
-      if (thread && conversation && thread.dataset.chatThread !== conversation.threadId) selectChat(thread.dataset.chatThread);
-    };
-    stop.onclick = async () => {
-      const request = pending;
-      if (!request || !request.ready || request.stopping) return;
-      request.stopping = true;
-      updateComposer();
-      try {
-        await jsonWrite("DELETE", base + "/chat/live/" + encodeURIComponent(request.id));
-        request.controller.abort();
-      } catch (failure) {
-        request.stopping = false;
-        notify(failure.message);
-        if (isCurrent()) updateComposer();
-      }
-    };
-    form.elements.question.onkeydown = event => {
-      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-        event.preventDefault();
-        if (!submit.disabled) form.requestSubmit(submit);
-      }
-    };
-    form.onsubmit = async event => {
-      event.preventDefault();
-      if (!isCurrent() || !conversation || pending || changingThread || !canAsk) return;
-      const data = new FormData(form);
-      const question = data.get("question").trim();
-      if (!question) return;
-      const request = { id: crypto.randomUUID(), controller: new AbortController(), question,
-        lastTurn: conversation.turns.at(-1)?.id ?? 0, progress: "正在连接课程助手" };
-      pending = request;
+  let pending = null;
+  let changingThread = false;
+  const drawConversation = () => {
+    let transcript = conversation.turns.map(turn => `
+      <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(turn.question)}</p></article>
+      <article class="course-chat-assistant"><strong>课程助手</strong>${answerMarkup(turn.reply, base)}</article>
+    `).join("");
+    if (pending) transcript += `
+      <article class="course-chat-user"><strong>你</strong><p class="answer-body">${h(pending.question)}</p></article>
+      <article class="course-chat-assistant"><strong>课程助手</strong><p id="course-chat-progress" class="hint" role="status">${h(pending.progress)}</p></article>`;
+    messages.innerHTML = transcript || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
+    messages.scrollTop = messages.scrollHeight;
+  };
+  const drawThreads = () => {
+    const busy = Boolean(pending) || changingThread;
+    threadList.innerHTML = threads.map(thread =>
+      `<button type="button" data-chat-thread="${h(thread.id)}" aria-current="${thread.id === conversation.threadId ? "true" : "false"}" ${busy ? "disabled" : ""}>${h(thread.title)}</button>`
+    ).join("") || empty("暂无对话记录。");
+  };
+  const updateComposer = () => {
+    submit.disabled = !canAsk || Boolean(pending) || changingThread;
+    submit.hidden = Boolean(pending);
+    stop.hidden = !pending;
+    stop.disabled = !pending?.ready || pending.stopping;
+    startChat.disabled = Boolean(pending) || changingThread;
+    drawThreads();
+  };
+  const selectChat = async thread => {
+    if (pending || changingThread) return;
+    changingThread = true;
+    updateComposer();
+    try {
+      const next = thread
+        ? await jsonWrite("PUT", base + "/chat/threads/" + encodeURIComponent(thread))
+        : await jsonWrite("POST", base + "/chat/new");
+      if (epoch !== state.epoch) return;
+      conversation = next;
       form.elements.question.value = "";
       output.replaceChildren();
       drawConversation();
-      updateComposer();
-      const operation = async () => {
-        const response = await api(chatPath + "/live", {
-          method: "POST", stream: true, signal: request.controller.signal,
-          body: { question, requestId: request.id, consent: data.has("consent"), threadId: conversation.threadId,
-            lastTurn: request.lastTurn }
-        });
-        request.ready = true;
-        if (isCurrent()) updateComposer();
-        return courseReplyStream(response, progress => {
-          request.progress = progress;
-          if (isCurrent()) $("#course-chat-progress").textContent = progress;
-        });
-      };
-      try {
-        const next = await trackKnowledgeWrite(writes, chatPath, operation());
-        if (!isCurrent()) return;
-        conversation = next;
-        const history = await api(chatPath + "/threads").catch(() => threads);
-        if (isCurrent()) threads = history;
-      } catch (failure) {
-        if (!isCurrent()) return;
-        if (failure.name === "AbortError" || failure.status === 409) {
-          conversation = await api(base + "/chat").catch(() => conversation);
-          threads = await api(base + "/chat/threads").catch(() => threads);
-        }
-        if (!isCurrent()) return;
-        const latest = conversation.turns.at(-1);
-        if (failure.name === "AbortError" && latest?.question === question && latest.id > request.lastTurn) return;
-        if (!form.elements.question.value) form.elements.question.value = question;
-        output.innerHTML = failure.name === "AbortError"
-          ? '<p class="hint">已停止生成。</p>'
-          : `<p class="error" role="alert">${h(failure.message)}</p>`;
-      } finally {
-        pending = null;
-        if (isCurrent()) {
-          drawConversation();
-          updateComposer();
-        }
+    } catch (failure) {
+      if (epoch === state.epoch) notify(failure.message);
+    } finally {
+      changingThread = false;
+      if (epoch === state.epoch) updateComposer();
+    }
+  };
+  startChat.onclick = () => selectChat(null);
+  threadList.onclick = event => {
+    const thread = event.target.closest("[data-chat-thread]");
+    if (thread && thread.dataset.chatThread !== conversation.threadId) selectChat(thread.dataset.chatThread);
+  };
+  stop.onclick = async () => {
+    const request = pending;
+    if (!request || !request.ready || request.stopping) return;
+    request.stopping = true;
+    updateComposer();
+    try {
+      await jsonWrite("DELETE", base + "/chat/live/" + encodeURIComponent(request.id));
+      request.controller.abort();
+    } catch (failure) {
+      request.stopping = false;
+      notify(failure.message);
+      if (epoch === state.epoch) updateComposer();
+    }
+  };
+  form.elements.question.onkeydown = event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      if (!submit.disabled) form.requestSubmit(submit);
+    }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (pending || changingThread || !canAsk) return;
+    const data = new FormData(form);
+    const question = data.get("question").trim();
+    if (!question) return;
+    const request = { id: crypto.randomUUID(), controller: new AbortController(), question,
+      lastTurn: conversation.turns.at(-1)?.id ?? 0, progress: "正在连接课程助手" };
+    pending = request;
+    form.elements.question.value = "";
+    output.replaceChildren();
+    drawConversation();
+    updateComposer();
+    try {
+      const response = await api(base + "/chat/live", {
+        method: "POST", stream: true, signal: request.controller.signal,
+        body: { question, requestId: request.id, consent: data.has("consent"), threadId: conversation.threadId,
+          lastTurn: request.lastTurn }
+      });
+      request.ready = true;
+      if (epoch === state.epoch) updateComposer();
+      const next = await courseReplyStream(response, progress => {
+        request.progress = progress;
+        if (epoch === state.epoch) $("#course-chat-progress").textContent = progress;
+      });
+      if (epoch !== state.epoch) return;
+      conversation = next;
+      threads = await api(base + "/chat/threads").catch(() => threads);
+    } catch (failure) {
+      if (epoch !== state.epoch) return;
+      if (failure.name === "AbortError" || failure.status === 409) {
+        conversation = await api(base + "/chat").catch(() => conversation);
+        threads = await api(base + "/chat/threads").catch(() => threads);
       }
-    };
-    async function loadConversation() {
-      messages.innerHTML = '<p class="hint" role="status">正在加载课程对话…</p>';
-      try {
-        await writes.get(chatPath);
-        if (!isCurrent()) return;
-        const [next, history] = await Promise.all([api(chatPath), api(chatPath + "/threads")]);
-        if (!isCurrent()) return;
-        conversation = next;
-        threads = history;
+      if (epoch !== state.epoch) return;
+      const latest = conversation.turns.at(-1);
+      if (failure.name === "AbortError" && latest?.question === question && latest.id > request.lastTurn) return;
+      if (!form.elements.question.value) form.elements.question.value = question;
+      output.innerHTML = failure.name === "AbortError"
+        ? '<p class="hint">已停止生成。</p>'
+        : `<p class="error" role="alert">${h(failure.message)}</p>`;
+    } finally {
+      pending = null;
+      if (epoch === state.epoch) {
         drawConversation();
         updateComposer();
-      } catch (failure) {
-        if (isCurrent()) loadError(messages, failure, loadConversation);
       }
     }
-
-    documentList.replaceChildren();
-    documentStatus.hidden = false;
-    form.reset();
-    output.replaceChildren();
-    updateComposer();
-    refreshDocuments();
-    loadConversation();
-  }
-
-  selector.onchange = () => selectCourse(Number(selector.value));
-  selectCourse(course.id);
+  };
+  draw();
+  drawConversation();
+  updateComposer();
+  queuePoll();
 }
 
-function fileEditor(base, document, embedding, writeDocuments, refresh, isCurrent) {
-  const accountWrites = state.knowledgeWrites;
-  return modal(document ? "替换课程资料" : "上传课程资料", `
+function fileEditor(base, document, embedding, refresh) {
+  modal(document ? "替换课程资料" : "上传课程资料", `
     ${document ? `<p class="notice">替换「${h(document.name)}」会清理旧索引。</p>` : ""}
     <label>文档<input type="file" name="file" accept=".pdf,.txt,.md,.markdown" required></label>
     <p class="hint">支持文本型 PDF 和 UTF-8 TXT、Markdown。单个文件最大 90 MB。</p>
@@ -1285,23 +1195,18 @@ function fileEditor(base, document, embedding, writeDocuments, refresh, isCurren
     const indexNow = data.has("indexNow");
     data.delete("indexNow");
     const path = base + "/documents" + (document ? "/" + document.id : "");
-    const upload = jsonWrite(document ? "PUT" : "POST", path, data);
-    const completion = writeDocuments(upload.then(async uploaded => {
-      if (!indexNow || uploaded.state === "READY" || accountWrites !== state.knowledgeWrites) return;
-      try {
-        await jsonWrite("POST", `${base}/documents/${uploaded.id}/index`, { consent: true });
-      } catch (failure) {
-        return failure.message;
-      }
-    }));
-    await upload;
+    const uploaded = await jsonWrite(document ? "PUT" : "POST", path, data);
     return async () => {
-      const indexError = await completion;
-      if (!isCurrent()) return;
-      if (indexError) notify("文档已保存。" + indexError);
+      if (indexNow && uploaded.state !== "READY") {
+        try {
+          await jsonWrite("POST", `${base}/documents/${uploaded.id}/index`, { consent: true });
+        } catch (failure) {
+          notify("文档已保存。" + failure.message);
+        }
+      }
       await refresh();
     };
-  }, document ? "确认替换" : "上传", isCurrent);
+  }, document ? "确认替换" : "上传");
 }
 
 async function start() {
