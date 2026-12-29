@@ -449,7 +449,7 @@ async function homePage(epoch) {
   const date = new Date(overview.today + "T00:00:00Z");
   const display = new Intl.DateTimeFormat("zh-CN", { dateStyle: "full", timeZone: "UTC" }).format(date);
   view.innerHTML = pageHead("学业概览", display,
-    '<a class="button" href="#courses">课程与章节</a><a class="button primary" href="#schedule">打开日历</a>') +
+    '<a class="button primary" href="#schedule">打开日历</a>') +
     `<div class="columns">
       ${panel("待办与近期截止",
         overview.deadlines.map(item => agendaSummary(item, courses)).join("") || empty("近期没有待办事项。"))}

@@ -98,7 +98,6 @@ small, .hint, .muted { color: var(--muted); font-size: .89rem; line-height: 1.55
 .grid-mark { background: linear-gradient(#b4d3d9,#b4d3d9) center/1px 100% no-repeat,
   linear-gradient(#b4d3d9,#b4d3d9) center/100% 1px no-repeat; }
 .calendar-mark { border-top-width: 4px; }
-.course-mark { border-left-width: 4px; }
 .book-mark { border-radius: 1px 4px 4px 1px; border-right-width: 4px; }
 .profile {
   margin-top: auto; padding: .65rem .35rem .05rem; border-top: 1px solid #476071;
@@ -216,7 +215,7 @@ dialog::backdrop { background: #12243584; }
 @media (max-width: 670px) {
   .app-layout { display: block; }
   .sidebar { height: auto; position: static; gap: .5rem; padding: .75rem .65rem .55rem; }
-  .sidebar nav { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .22rem; }
+  .sidebar nav { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: .22rem; }
   .sidebar nav a { justify-content: center; padding: .55rem .1rem; font-size: .77rem; text-align: center; }
   .nav-mark { display: none; }
   .profile { padding: .1rem 0 0; }
