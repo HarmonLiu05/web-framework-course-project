@@ -250,6 +250,13 @@ dialog::backdrop { background: #12243584; }
 }
 
 .knowledge-sidebar { display: grid; gap: 1rem; min-width: 0; }
+.knowledge-sidebar #document-list .row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+.knowledge-sidebar #document-list .row-title { display: block; }
+.knowledge-sidebar #document-list .row-actions { justify-content: flex-start; }
 .course-chat-threads { max-height: 15rem; overflow: auto; padding: .5rem; }
 .course-chat-threads button {
   display: block;
