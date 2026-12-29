@@ -577,7 +577,7 @@ function miniCalendar(year, month, today, selected, weekStart, weekEnd, byDay) {
   return `<div class="mini-calendar">${labels}${gap.repeat(first)}${cells.join("")}</div>`;
 }
 
-// Items are time points. Reserve enough space for each label when assigning columns.
+// Reserve the event's duration or enough space for its label when assigning columns.
 function weekEvents(entries, courses) {
   const sorted = [...entries].sort((left, right) => left.minute - right.minute);
   let columns = [];
@@ -588,23 +588,34 @@ function weekEvents(entries, courses) {
       columns = [];
       groups.push(columns);
     }
-    let index = columns.findIndex(column => column.at(-1).minute + 34 <= entry.minute);
+    let index = columns.findIndex(column => column.at(-1).endMinute <= entry.minute);
     if (index === -1) index = columns.push([]) - 1;
     columns[index].push(entry);
-    groupEnd = entry.minute + 34;
+    groupEnd = Math.max(groupEnd, entry.endMinute);
   }
-  return groups.flatMap(group => group.flatMap((column, index) => column.map(({ item, key, minute, time }) => {
+  return groups.flatMap(group => group.flatMap((column, index) => column.map(({ item, key, minute, time, duration }) => {
     const repeating = item.kind === "WEEKLY";
     const type = repeating ? "每周重复" : kinds[item.kind];
     const course = courseName(courses, item.courseId);
-    const label = `${time} ${repeating || item.kind === "EXAM" ? "开始" : "截止"} · ${type} · ${item.title} · ${course}${
+    const label = `${time} ${repeating || item.kind === "EXAM" || (item.kind === "OTHER" && item.startsAt) ? "开始" : "截止"} · ${type} · ${item.title} · ${course}${
       item.completed ? " · 已完成" : item.overdue ? " · 逾期" : ""}`;
     return `<button type="button" class="week-event ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}"
       data-action="${repeating ? "open-weekly" : "open-item"}" data-id="${h(item.id)}"
       ${repeating ? `data-start="${h(item.startsAt)}"` : ""} aria-label="${key} ${h(label)}" title="${h(label)}"
-      style="--start-hour:${minute / 60};--column:${index};--columns:${group.length}">
+      data-minute="${minute}" data-duration="${duration}" data-column="${index}" data-columns="${group.length}">
       <span class="week-event-time">${time}</span><span class="week-event-title">${h(item.title)}</span></button>`;
   }))).join("");
+}
+
+function positionWeekEvents(scroll) {
+  // The content security policy disallows style attributes in rendered HTML.
+  for (const event of scroll.querySelectorAll(".week-event")) {
+    const { minute, duration, column, columns } = event.dataset;
+    event.style.setProperty("--start-hour", Number(minute) / 60);
+    event.style.setProperty("--duration-hours", Number(duration) / 60);
+    event.style.setProperty("--column", column);
+    event.style.setProperty("--columns", columns);
+  }
 }
 
 function weekCalendar(days, today, selected, byDay, courses) {
@@ -680,12 +691,17 @@ async function schedulePage(epoch) {
       </aside>
       <div id="schedule-week" class="section-stack"></div>
     </div>`;
-  const timeEntry = (item, instant) => {
+  const minuteOfDay = time => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+  const timeEntry = (item, instant, end) => {
     const [key, time] = localInput(instant).split("T");
-    const minute = Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
-    return { item, key, time, minute };
+    const minute = minuteOfDay(time);
+    const [endDay, endTime] = localInput(end).split("T");
+    const duration = endDay > key ? 1440 - minute : endDay === key ? Math.max(0, minuteOfDay(endTime) - minute) : 0;
+    return { item, key, time, minute, duration, endMinute: minute + Math.max(duration, 34) };
   };
-  const timed = items.filter(calendarTime).map(item => timeEntry(item, calendarTime(item)));
+  const weekTime = item => (item.kind === "OTHER" && item.startsAt) || calendarTime(item);
+  const timed = items.filter(weekTime).map(item => timeEntry(item, weekTime(item),
+    item.kind === "OTHER" && item.startsAt ? item.dueAt : null));
   let occurrences = [];
   let range;
   let updateVersion = 0;
@@ -717,7 +733,7 @@ async function schedulePage(epoch) {
     }
     const byDay = new Map();
     const repeated = occurrences.map(occurrence => timeEntry(
-      { ...occurrence, id: occurrence.ruleId, kind: "WEEKLY" }, occurrence.startsAt));
+      { ...occurrence, id: occurrence.ruleId, kind: "WEEKLY" }, occurrence.startsAt, occurrence.endsAt));
     for (const entry of [...timed, ...repeated]) {
       if (!matches(entry.item)) continue;
       if (!byDay.has(entry.key)) byDay.set(entry.key, []);
@@ -732,12 +748,13 @@ async function schedulePage(epoch) {
     const sameWeek = previous?.dataset.week === weekStart;
     const previousTop = previous?.scrollTop;
     const previousLeft = previous?.scrollLeft;
-    const unscheduled = items.filter(item => !calendarTime(item) && matches(item));
+    const unscheduled = items.filter(item => !weekTime(item) && matches(item));
     const pendingOpen = $(".schedule-pending")?.open;
     $("#schedule-week").innerHTML = weekCalendar(days, today, selected, byDay, courses) + (unscheduled.length
       ? `<details class="panel schedule-pending"${pendingOpen ? " open" : ""}><summary>时间待补 · ${unscheduled.length} 项</summary>
         ${unscheduled.map(item => agendaRow(item, courses)).join("")}</details>` : "");
     const scroll = $(".week-scroll");
+    positionWeekEvents(scroll);
     if (sameWeek) {
       scroll.scrollTop = previousTop;
       scroll.scrollLeft = previousLeft;
