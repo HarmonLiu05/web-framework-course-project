@@ -1042,10 +1042,10 @@ function fileEditor(base, document, embedding, refresh) {
   modal(document ? "替换课程资料" : "上传课程资料", `
     ${document ? `<p class="notice">替换「${h(document.name)}」会清理旧索引。</p>` : ""}
     <label>文档<input type="file" name="file" accept=".pdf,.txt,.md,.markdown" required></label>
-    <p class="hint">支持文本型 PDF 和 UTF-8 TXT、Markdown。单个文件最大 100 MB。</p>
+    <p class="hint">支持文本型 PDF 和 UTF-8 TXT、Markdown。单个文件最大 90 MB。</p>
     ${embedding.available ? `<label class="check"><input type="checkbox" name="indexNow">
       上传后建立索引，同意将解析后的文档文本发送至 ${h(embedding.provider)}。</label>` : ""}`, async data => {
-    if (data.get("file")?.size > 100 * 1024 ** 2) throw new Error("课程资料单个文件最大 100 MB。");
+    if (data.get("file")?.size > 90_000_000) throw new Error("课程资料单个文件最大 90 MB。");
     const indexNow = data.has("indexNow");
     data.delete("indexNow");
     const path = base + "/documents" + (document ? "/" + document.id : "");

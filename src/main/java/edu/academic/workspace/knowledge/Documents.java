@@ -37,7 +37,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 @Repository
 class Documents {
-    static final long MAX_BYTES = 100L * 1024 * 1024;
+    static final long MAX_BYTES = 90_000_000L;
     enum State { UPLOADED, INDEXING, READY, STALE, FAILED }
     record Document(long id, String name, Format format, long size, int version, State state, String indexError) {}
     record FileContent(String name, Format format, byte[] bytes) {}
@@ -255,7 +255,7 @@ class Documents {
             throw ApiException.badRequest("请选择非空文档。");
         }
         if (file.getSize() > MAX_BYTES) {
-            throw ApiException.badRequest("课程资料单个文件最大 100 MB。");
+            throw ApiException.badRequest("课程资料单个文件最大 90 MB。");
         }
         String filename = Objects.requireNonNullElse(file.getOriginalFilename(), "");
         String name = filename.replace('\\', '/');

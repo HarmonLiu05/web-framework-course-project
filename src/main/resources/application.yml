@@ -17,8 +17,8 @@ spring:
       mode: always
   servlet:
     multipart:
-      max-file-size: 100MB
-      max-request-size: 101MB
+      max-file-size: 90000000B
+      max-request-size: 91000000B
       file-size-threshold: 0B
 academic:
   weixin:
