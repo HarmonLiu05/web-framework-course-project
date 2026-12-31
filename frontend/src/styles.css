@@ -260,7 +260,7 @@ dialog::backdrop { background: #12243584; }
   .sidebar { height: auto; position: static; gap: .5rem; padding: .75rem .65rem .55rem; }
   .sidebar nav { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: .22rem; }
   .sidebar nav a { justify-content: center; padding: .55rem .1rem; font-size: .77rem; text-align: center; }
-  .nav-mark { display: none; }
+  .nav-mark, .nav-chat { display: none; }
   .profile { padding: .1rem 0 0; }
   .profile-name { flex: 1; width: auto; }
   .profile button { min-height: 32px; }

@@ -88,8 +88,10 @@ function renderMarkdown(value) {
 }
 
 class RequestError extends Error {
-  constructor(status, message) {
+  constructor(status, message, data = {}) {
     super(message);
+    this.code = data.code;
+    this.details = data.details;
     this.status = status;
   }
 }
@@ -108,7 +110,7 @@ async function api(path, { method = "GET", body, signal, stream = false } = {}) 
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     if (response.status === 403) state.csrf = null;
-    throw new RequestError(response.status, data.message || "请求失败，请稍后重试。");
+    throw new RequestError(response.status, data.message || "请求失败，请稍后重试。", data);
   }
   if (stream) return response;
   const text = await response.text();

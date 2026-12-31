@@ -6,10 +6,12 @@ import Home from "./pages/Home.vue";
 import Schedule from "./pages/Schedule.vue";
 import Courses from "./pages/Courses.vue";
 import Knowledge from "./pages/Knowledge.vue";
+import Chat from "./pages/Chat.vue";
+import { MessageCircle } from "@lucide/vue";
 import Agent from "./pages/Agent.vue";
 import Admin from "./pages/Admin.vue";
 
-const pages = { home: Home, schedule: Schedule, courses: Courses, knowledge: Knowledge, agent: Agent, admin: Admin };
+const pages = { home: Home, schedule: Schedule, courses: Courses, knowledge: Knowledge, chat: Chat, agent: Agent, admin: Admin };
 const boot = ref("正在加载学业工作台…");
 const error = ref("");
 const dialog = ref(null);
@@ -86,6 +88,7 @@ onUnmounted(() => {
         <a href="#home" :aria-current="state.route === 'home' ? 'page' : null"><span class="nav-mark grid-mark" aria-hidden="true"></span>学业概览</a>
         <a href="#schedule" :aria-current="state.route === 'schedule' ? 'page' : null"><span class="nav-mark calendar-mark" aria-hidden="true"></span>学业日程</a>
         <a href="#knowledge" :aria-current="state.route === 'knowledge' ? 'page' : null"><span class="nav-mark book-mark" aria-hidden="true"></span>课程知识库</a>
+        <a href="#chat" :aria-current="state.route === 'chat' ? 'page' : null"><MessageCircle class="nav-chat" :size="16" aria-hidden="true" />AI 对话</a>
         <a href="#agent" :aria-current="state.route === 'agent' ? 'page' : null">微信 Agent</a>
         <a href="#admin" :aria-current="state.route === 'admin' ? 'page' : null" id="admin-nav" :hidden="!state.profile.admin">管理员</a>
       </nav>
