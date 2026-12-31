@@ -21,3 +21,7 @@
 # Local database and Word lock files
 /data/
 ~$*.docx
+
+/frontend/node_modules/
+/frontend/dist/
+/frontend/test-results/
