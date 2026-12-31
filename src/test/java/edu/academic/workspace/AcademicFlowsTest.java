@@ -709,12 +709,12 @@ class AcademicFlowsTest {
             .andExpect(jsonPath("$[*].day", org.hamcrest.Matchers.containsInAnyOrder("WEDNESDAY", "THURSDAY")))
             .andExpect(jsonPath("$[0].lastDate").isEmpty());
         mvc.perform(get("/api/schedule/weekly").session(other)).andExpect(jsonPath("$.length()").value(0));
-        var date = LocalDate.now(ZoneId.of("Asia/Shanghai")).plusWeeks(1);
+        var date = nextWeeklyCalendarTestDate();
         mvc.perform(get("/api/schedule/weekly/occurrences").session(owner)
             .param("from", date.toString()).param("through", date.plusDays(6).toString()))
             .andExpect(jsonPath("$.length()").value(2)).andExpect(jsonPath("$[0].title").value("吃午饭"))
             .andExpect(jsonPath("$[1].title").value("吃午饭"));
-        assertThat(talk(connection, UUID.randomUUID(), "查看午饭日程")).isEqualTo("查到 2 次午饭");
+        assertThat(talk(connection, UUID.randomUUID(), "查看下周午饭日程")).isEqualTo("查到 2 次午饭");
         assertThat(talk(connection, UUID.randomUUID(), "停止周三午饭重复")).isEqualTo("操作已保存");
         mvc.perform(get("/api/schedule/weekly/occurrences").session(owner)
             .param("from", date.toString()).param("through", date.plusDays(6).toString()))
@@ -1194,9 +1194,11 @@ class AcademicFlowsTest {
                     answer(exchange, result.isArray() ? "已保存 " + result.size() + " 条每周规则" : result.toString());
                 }
             }
-            case "查看午饭日程" -> {
+            case "查看下周午饭日程" -> {
                 if (outcomes.isEmpty()) {
-                    callTool(exchange, "manage_schedule", Map.of("action", "list", "title", "午饭"));
+                    var from = nextWeeklyCalendarTestDate();
+                    callTool(exchange, "manage_schedule", Map.of("action", "list", "title", "午饭",
+                        "from", from.toString(), "through", from.plusDays(6).toString()));
                 } else {
                     answer(exchange, "查到 " + outcomes.getFirst().path("weekly_occurrences").size() + " 次午饭");
                 }
@@ -1400,6 +1402,11 @@ class AcademicFlowsTest {
             default -> { return false; }
         }
         return true;
+    }
+
+    private static LocalDate nextWeeklyCalendarTestDate() {
+        return LocalDate.now(ZoneId.of("Asia/Shanghai"))
+            .with(TemporalAdjusters.next(DayOfWeek.MONDAY));
     }
 
     private static boolean hasUserMessage(JsonNode messages, String text) {
