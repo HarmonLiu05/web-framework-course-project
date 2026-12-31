@@ -19,6 +19,16 @@ test("独立前端通过代理完成登录、日程、课程、资料预览和�
   await page.locator("#auth-submit").click();
   await expect(page.locator("#profile-name")).toHaveText(username);
   await page.getByText("打开日历").click();
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(page.locator(".day-agenda-list")).toBeVisible();
+    await expect(page.locator(".week-grid")).toHaveCount(0);
+    await expect(page.locator(".day-chip")).toHaveCount(7);
+    await action("next-week").click();
+    await action("today").click();
+    await expect(page.locator('.day-chip[aria-pressed="true"]')).toHaveAttribute("aria-current", "date");
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   await action("add-item").click();
   await page.locator("[name=title]").fill("数据库实验");
   await save();
