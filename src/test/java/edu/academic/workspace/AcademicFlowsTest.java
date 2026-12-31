@@ -114,32 +114,10 @@ class AcademicFlowsTest {
     }
 
     @Test
-    void onlyCurrentVersionedFrontendAssetsArePubliclyCacheable() throws Exception {
-        String html = mvc.perform(get("/"))
-            .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
-            .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
-        mvc.perform(get("/index.html")).andExpect(status().isOk()).andExpect(content().string(html))
-            .andExpect(header().string("Cache-Control", "no-store"));
-
-        var frontend = Pattern.compile("src=\"(/assets/[0-9a-f]{64})/app\\.js\"").matcher(html);
-        var markdown = Pattern.compile("data-markdown-assets=\"(/assets/[0-9a-f]{64}/vendor/markdown/)\"").matcher(html);
-        assertThat(frontend.find()).isTrue();
-        assertThat(markdown.find()).isTrue();
-        assertThat(html).contains("href=\"" + frontend.group(1) + "/styles.css\"")
-            .doesNotContain(".min.js\"");
-        for (String path : List.of(frontend.group(1) + "/app.js", frontend.group(1) + "/styles.css",
-                markdown.group(1) + "markdown-it-15.2.2.min.js", markdown.group(1) + "katex-0.19.4.min.js",
-                markdown.group(1) + "texmath-1.0.0.js")) {
-            mvc.perform(get(path)).andExpect(status().isOk())
-                .andExpect(header().string("Cache-Control", "max-age=31536000, public, immutable"))
-                .andExpect(header().doesNotExist("Set-Cookie"));
+    void backendOnlyServesApiAndProtectsSessionResponses() throws Exception {
+        for (String path : List.of("/", "/index.html", "/app.js", "/styles.css", "/assets/app.js")) {
+            mvc.perform(get(path)).andExpect(status().isUnauthorized());
         }
-        mvc.perform(get("/assets/" + "0".repeat(64) + "/app.js")).andExpect(status().isNotFound())
-            .andExpect(header().string("Cache-Control", "no-store"));
-        mvc.perform(get(frontend.group(1) + "/index.html")).andExpect(status().isNotFound())
-            .andExpect(header().string("Cache-Control", "no-store"));
-        mvc.perform(get("/app.js")).andExpect(status().isOk())
-            .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")));
         mvc.perform(get("/api/session/csrf")).andExpect(status().isOk())
             .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")));
         mvc.perform(get("/api/courses")).andExpect(status().isUnauthorized())

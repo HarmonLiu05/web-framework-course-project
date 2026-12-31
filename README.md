@@ -1,5 +1,39 @@
 # 学业工作台
 
+## 本地开发
+
+后端是根目录的 Spring Boot 工程，使用 JDK 21、Maven 和内嵌 H2。前端位于 `frontend/`，使用 Vue 3、Vite 和 Node.js 22.12+（推荐 24）。两个工程独立构建，前端沿用原有哈希路由、样式和本地 Markdown 资源。
+
+在仓库根目录运行后端，默认端口为 8080。首次迁移请执行 clean，避免旧静态资源残留在 target 中。保留项目根目录作为工作目录，以便继续使用原有的 `data/`。
+
+```sh
+mvn clean package
+java -jar target/academic-workspace-0.1.0-SNAPSHOT.jar
+```
+
+在另一个终端从仓库根目录启动前端。
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+从 Vite 输出的地址进入工作台，默认是 `http://127.0.0.1:5173/`。浏览器请求同源的 `/api/*`，Vite 将请求代理至 `http://127.0.0.1:8080`。若后端地址有变化，启动 Vite 前设置 `API_TARGET`。会话 Cookie、CSRF 令牌、上传、下载和流式对话均走同一代理。模型密钥只配置在后端。
+
+### AI 对话
+
+登录后从主导航进入「AI 对话」或打开 `/#chat`。首次发送会创建会话，可以追问、停止生成、查看历史或删除对话。聊天只使用本会话上下文，需要引用课件时请使用「课程知识库」。
+
+平台模型沿用 `ACADEMIC_AGENT_AI_BASE_URL`、`ACADEMIC_AGENT_AI_API_KEY` 和 `ACADEMIC_AGENT_AI_CHAT_MODEL`，未设置时沿用通用 AI 配置。也可以在「微信 Agent」中配置个人模型。没有可用模型时仍可阅读历史消息。详见[接口文档](docs/ai-chat-api-v1.md)和[后端设计](docs/ai-chat-backend-v1.md)。
+
+### 构建与测试
+
+- 在根目录运行 `mvn test` 执行后端测试。
+- 在 `frontend/` 运行 `npm run build` 生成 `dist/`，可用 `npm run preview` 配合已启动的后端检查产物。
+- 先按上文生成 JAR，在 `frontend/` 运行 `npx playwright install chromium`，再运行 `npm test`。已有 Chromium 时可设置 `CHROMIUM_PATH` 指向可执行文件，跳过浏览器安装。测试自动启动独立的内存 H2 后端和前端预览，使用端口 18081 和 4174。模拟模型监听本机端口 18083，不需要真实密钥。
+- 部署时同时发布前端静态文件和后端 JAR。静态服务器必须将 `/api/*` 原路径转发至后端。Windows 和 Cloudflare Tunnel 的具体配置见[部署手册](docs/deployment.md)。
+
 ## 微信使用教程
 
 入口：[study.harmon.lol](https://study.harmon.lol/)
