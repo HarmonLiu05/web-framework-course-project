@@ -225,3 +225,55 @@ CREATE TABLE IF NOT EXISTS agent_weekly_draft (
 ALTER TABLE agent_reminder ADD COLUMN IF NOT EXISTS weekly_schedule_id UUID REFERENCES weekly_schedule(id) ON DELETE CASCADE;
 ALTER TABLE agent_reminder ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE;
 CREATE INDEX IF NOT EXISTS agent_reminder_weekly ON agent_reminder(weekly_schedule_id, status);
+
+CREATE TABLE IF NOT EXISTS ai_conversation (
+    id VARCHAR(40) PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+    title VARCHAR(200) NOT NULL,
+    model VARCHAR(64) NOT NULL,
+    active_message_id VARCHAR(40),
+    created_at TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+    deleted_at TIMESTAMP WITH TIME ZONE,
+    UNIQUE (user_id, id)
+);
+CREATE INDEX IF NOT EXISTS ai_conversation_page ON ai_conversation(user_id, updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS ai_message (
+    id VARCHAR(40) PRIMARY KEY,
+    conversation_id VARCHAR(40) NOT NULL REFERENCES ai_conversation(id) ON DELETE CASCADE,
+    seq BIGINT NOT NULL,
+    parent_message_id VARCHAR(40),
+    role VARCHAR(10) NOT NULL CHECK (role IN ('user','assistant')),
+    content CLOB NOT NULL,
+    status VARCHAR(12) NOT NULL CHECK (status IN ('pending','generating','completed','stopped','failed')),
+    model VARCHAR(64),
+    created_at TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+    UNIQUE (conversation_id, seq),
+    UNIQUE (conversation_id, id),
+    FOREIGN KEY (conversation_id, parent_message_id) REFERENCES ai_message(conversation_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS ai_chat_run (
+    id VARCHAR(40) PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    conversation_id VARCHAR(40) NOT NULL,
+    client_message_id UUID NOT NULL,
+    fingerprint VARCHAR(64) NOT NULL,
+    user_message_id VARCHAR(40) NOT NULL,
+    assistant_message_id VARCHAR(40) NOT NULL UNIQUE,
+    model VARCHAR(64) NOT NULL,
+    status VARCHAR(12) NOT NULL CHECK (status IN ('pending','generating','stopping','completed','stopped','failed')),
+    active_slot INT GENERATED ALWAYS AS (CASE WHEN status IN ('pending','generating','stopping') THEN 1 END),
+    finish_reason VARCHAR(32),
+    input_tokens BIGINT,
+    output_tokens BIGINT,
+    total_tokens BIGINT,
+    created_at TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+    finished_at TIMESTAMP(6) WITH TIME ZONE,
+    UNIQUE (user_id, client_message_id),
+    UNIQUE (conversation_id, active_slot),
+    FOREIGN KEY (user_id, conversation_id) REFERENCES ai_conversation(user_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (conversation_id, user_message_id) REFERENCES ai_message(conversation_id, id),
+    FOREIGN KEY (conversation_id, assistant_message_id) REFERENCES ai_message(conversation_id, id)
+);

@@ -25,6 +25,7 @@ final class ModelEventStream {
     private final Map<Integer, Tool> tools = new TreeMap<>();
     private JsonNode usage;
     private boolean finished;
+    private String finishReason = "stop";
 
     JsonNode read(InputStream input, ObjectMapper json, Consumer<String> delta) throws IOException {
         var event = new StringBuilder();
@@ -55,7 +56,7 @@ final class ModelEventStream {
             }
         }
         ObjectNode response = json.createObjectNode();
-        response.putArray("choices").addObject().set("message", message);
+        response.putArray("choices").addObject().put("finish_reason", finishReason).set("message", message);
         if (usage != null) response.set("usage", usage);
         return response;
     }
@@ -70,7 +71,10 @@ final class ModelEventStream {
         if (chunk.path("usage").isObject()) usage = chunk.path("usage");
         for (JsonNode choice : chunk.path("choices")) {
             if (choice.path("index").asInt(0) != 0) continue;
-            if (choice.hasNonNull("finish_reason")) finished = true;
+            if (choice.hasNonNull("finish_reason")) {
+                finished = true;
+                finishReason = choice.path("finish_reason").asText();
+            }
             JsonNode part = choice.path("delta");
             String content = part.path("content").asText("");
             if (!content.isEmpty()) {
