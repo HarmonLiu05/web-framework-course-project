@@ -1,5 +1,54 @@
 # 学业工作台
 
+学业工作台把课程与章节进度、学业日程、课程资料问答和通用 AI 对话集中到一个网页中。绑定微信机器人后，也能在微信里查询截止事项、创建日程和设置提醒。
+
+## 项目架构
+
+项目采用 **Vue 3 + Spring Boot 前后端分离**。Vue 与 API 独立构建，同源访问由开发时的 Vite 代理或生产环境的反向代理提供。后端是一个 Spring Boot 应用，按业务分包，使用 Spring Security 处理会话和 CSRF，并通过 `JdbcClient` 访问内嵌 H2。
+
+```mermaid
+flowchart LR
+    Browser["浏览器 · Vue 3"] --> Proxy["Vite 或生产反向代理"]
+    Proxy -->|"/api/*"| Backend["Spring Boot · Spring Security + MVC"]
+    Backend -->|"JdbcClient"| Database[("H2")]
+    Backend -->|"聊天与向量请求"| AI["AI 服务"]
+    Backend <-->|"轮询消息与发送回复"| Weixin["微信机器人"]
+```
+
+### 代码结构
+
+| 路径 | 职责 |
+| --- | --- |
+| [`frontend/src/`](frontend/src/) | `main.js` 挂载 Vue，`App.vue` 负责主布局、登录状态和哈希路由，`workspace.js` 封装 API 请求和页面共享逻辑，`chatStream.js` 解析通用对话的 SSE 事件 |
+| [`frontend/src/pages/`](frontend/src/pages/) | 登录、概览、日程、课程、知识库、AI 对话、微信 Agent 和管理员页面 |
+| [`src/main/java/edu/academic/workspace/`](src/main/java/edu/academic/workspace/) | `AcademicApplication` 是后端入口。业务包及分工见下表 |
+| [`src/main/resources/`](src/main/resources/) | `application.yml` 配置数据源和外部服务，`schema.sql` 管理 H2 表和索引，`agent/` 存放微信 Agent 的系统提示词 |
+| [`src/test/java/`](src/test/java/) 与 [`frontend/tests/`](frontend/tests/) | Java 单元与集成测试，以及从浏览器经过代理到 Spring Boot 的 Playwright 测试 |
+| [`docs/`](docs/) | API 契约、AI 对话后端设计、部署和回滚说明 |
+
+| 后端包 | 职责 |
+| --- | --- |
+| `identity`、`administration` | 用户注册登录、会话、时区和管理员接口 |
+| `course`、`progress`、`schedule`、`overview` | 课程、章节进度、日程和概览 |
+| `knowledge` | 课程资料解析、切片、向量索引和带引用的问答 |
+| `chat` | 通用 AI 对话的会话、消息、生成任务、流式响应和取消 |
+| `agent`、`weixin` | 学业工具与提醒、微信账号绑定、消息接收和回复 |
+| `infrastructure.ai`、`common` | 模型选择、上游 AI 调用、用量记录及公共异常处理 |
+
+### 设计原则与实现
+
+| 设计 | 代码中的例子 |
+| --- | --- |
+| 按业务分包与分层 | `CourseController` 接收 HTTP 请求并取出当前用户，`Courses` 执行课程操作，通过 `JdbcClient` 读写 H2。部分业务服务直接持有 SQL。 |
+| 依赖注入 | Spring 通过构造器为 `CourseController` 注入 `Courses`，也为 `ChatStreams` 注入 `ChatStore` 和 `ChatModels`。集成测试可通过配置把模型服务指向本地模拟端点。 |
+| 网关模式 | `AiGateway` 封装课程知识库和 Agent 的模型及向量调用，`ChatModels` 负责通用聊天的模型选择与流式调用。`WeixinClient` 封装微信 HTTP 协议。 |
+| 事务与状态机 | `ChatStore` 在一次事务内写入用户消息、助手占位和生成任务，通过会话锁及唯一约束限制并发任务，用 `clientMessageId` 识别重复发送。任务的进行中状态包括 `pending`、`generating` 和 `stopping`，最终保存为 `completed`、`stopped` 或 `failed`。 |
+
+### 两条 AI 请求链路
+
+- **通用对话**。`Chat.vue` 向 `POST /api/chat/stream` 发送消息。`ChatController` 校验请求，`ChatStore` 持久化任务并组装当前会话上下文，`ChatStreams` 调用模型，通过 SSE 发送 `start`、`delta` 和终止事件。前端逐段显示回复，后端保存生成快照和终态。 [AI 对话接口契约](docs/ai-chat-api-v1.md)
+- **课程知识库**。`DocumentIndexing` 解析资料、切片并生成向量。`KnowledgeAnswers` 检索当前课程的相关片段，将片段交给模型组织回答，并校验返回的引用。这是检索增强生成（RAG）的实现。
+
 ## 本地开发
 
 后端是根目录的 Spring Boot 工程，使用 JDK 21、Maven 和内嵌 H2。前端位于 `frontend/`，使用 Vue 3、Vite 和 Node.js 22.12+（推荐 24）。两个工程独立构建，前端沿用原有哈希路由、样式和本地 Markdown 资源。
