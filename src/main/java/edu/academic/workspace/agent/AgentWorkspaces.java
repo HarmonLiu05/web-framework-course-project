@@ -89,6 +89,14 @@ class AgentWorkspaces {
             .params(userId, eventId).query(String.class).optional();
     }
 
+    boolean lockActive(Workspace workspace) {
+        long userId = workspace.userId();
+        db.sql("SELECT id FROM app_user WHERE id = ? FOR UPDATE").param(userId).query(Long.class).single();
+        db.sql("SELECT user_id FROM agent_workspace WHERE user_id = ? FOR UPDATE").param(userId).query(Long.class).single();
+        return boundTo(userId, workspace.accountKey(), workspace.sender())
+            .filter(current -> current.threadId().equals(workspace.threadId())).isPresent();
+    }
+
     @Transactional
     String record(Workspace workspace, UUID eventId, String question, Result result, String toolTrace) {
         db.sql("SELECT user_id FROM agent_workspace WHERE user_id = ? FOR UPDATE")

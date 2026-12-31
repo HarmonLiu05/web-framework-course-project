@@ -159,7 +159,7 @@ public class WeixinReminders {
             var lastDate = current.plus(1, ChronoUnit.DAYS).atZone(zone).toLocalDate();
             var firstDate = current.minus(5, ChronoUnit.MINUTES).atZone(zone).toLocalDate();
             for (var date = rule.firstOnOrAfter(firstDate);
-                 !date.isAfter(rule.lastDate()) && !date.isAfter(lastDate); date = date.plusWeeks(1)) {
+                 rule.includesDate(date) && !date.isAfter(lastDate); date = date.plusWeeks(1)) {
                 Instant start = rule.startOn(date);
                 if (start == null) continue;
                 Instant due = start.minus(rule.leadMinutes(), ChronoUnit.MINUTES);

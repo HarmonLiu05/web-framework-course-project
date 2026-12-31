@@ -379,7 +379,7 @@ async function agentPage(epoch) {
     `<div class="controls"><button type="button" id="agent-scan" class="primary">${status.bound ? "重新扫码" : "扫码绑定"}</button>
       ${status.bound ? '<button type="button" id="agent-unlink">解除微信绑定</button>' : ""}</div>`;
   const settings = `<label class="check"><input type="checkbox" id="agent-consent" ${status.modelConsent ? "checked" : ""}>
-    允许 AI 使用当前问题、近期对话、工作区笔记和相关日程。提出相应请求时，AI 也会接收选中的文件节选、课程资料节选或通知截图。</label>`;
+    允许主模型读取当前问题、近期对话、当前微信会话的最近截图、工作区笔记和相关日程。查询文件或课件时，也会发送相关节选。</label>`;
   const model = status.model;
   const providers = { PICPI: "PicPi", DEEPSEEK: "DeepSeek", OPENAI: "OpenAI", DASHSCOPE: "阿里云百炼" };
   const providerOptions = Object.entries(providers).map(([id, name]) =>
@@ -407,8 +407,7 @@ async function agentPage(epoch) {
       </select></label>
       <fieldset class="agent-model-fields form-stack" id="agent-model-fields" ${model?.enabled ? "" : "hidden disabled"}>
         <label>服务商<select name="provider">${providerOptions}</select></label>
-        <label>对话模型<input name="model" value="${h(model?.model || "")}" maxlength="160" required></label>
-        <label>多模态模型（可选）<input name="visionModel" value="${h(model?.visionModel || "")}" placeholder="留空时使用对话模型" maxlength="160"></label>
+        <label>主模型<input name="model" value="${h(model?.model || "")}" maxlength="160" required></label>
         <label>API Key<input name="apiKey" type="password" autocomplete="new-password" maxlength="1024"
           placeholder="${model ? "留空保留当前服务商的密钥" : "首次配置请输入 API Key"}"></label>
       </fieldset>
@@ -641,7 +640,8 @@ function weekEvents(entries, courses) {
       const period = repeating ? `${time}–${clockLabel(end)}` : time;
       const compact = columnCount > 1;
       const visiblePeriod = repeating && !compact ? period : time;
-      const timing = repeating ? period : `${time} ${item.kind === "EXAM" ? "开始" : "截止"}`;
+      const starts = item.kind === "EXAM" || (item.kind === "OTHER" && item.startsAt);
+      const timing = repeating ? period : `${time} ${starts ? "开始" : "截止"}`;
       const label = `${timing} · ${type} · ${item.title} · ${course}${
         item.completed ? " · 已完成" : item.overdue ? " · 逾期" : ""}`;
       return `<button type="button" class="week-event ${item.kind.toLowerCase()}${item.completed ? " done" : item.overdue ? " late" : ""}${compact ? " compact" : ""}"
@@ -822,13 +822,13 @@ function weeklySummary(rule) {
 
 function weeklyDetails(rule, occurrence, courses) {
   const { year, month, day } = zonedParts(new Date(), rule.zoneId);
-  const stopped = rule.stoppedAt || `${year}-${month}-${day}` > rule.lastDate;
+  const stopped = rule.stoppedAt || (rule.lastDate && `${year}-${month}-${day}` > rule.lastDate);
   const reminder = rule.leadMinutes == null ? "未设微信提醒" : !rule.reminderConnected ? "微信提醒已停用"
     : rule.leadMinutes === 0 ? "开始时提醒" : `提前 ${rule.leadMinutes} 分钟提醒`;
   modal(rule.title, `
     ${occurrence ? `<p>${h(displayTime(occurrence.startsAt))} 至 ${h(displayTime(occurrence.endsAt))}</p>` : ""}
     <p>${h(weeklySummary(rule))}</p>
-    <p>${h(rule.firstDate)} 至 ${h(rule.lastDate)} · ${h(courseName(courses, rule.courseId))}</p>
+    <p>${h(rule.firstDate)}${rule.lastDate ? ` 至 ${h(rule.lastDate)}` : " 起"} · ${h(courseName(courses, rule.courseId))}</p>
     <p>${h(reminder)}${rule.stoppedAt ? " · 已停止" : ""}</p>
     ${stopped ? "" : '<p class="hint">停止后，未来的日程和未投递的提醒将取消。</p>'}`, async () => {
       if (stopped) return;
@@ -865,12 +865,14 @@ async function schedulePage(epoch) {
       </aside>
       <div id="schedule-week" class="section-stack"></div>
     </div>`;
-  const timeEntry = (item, instant) => {
-    const [key, time] = localInput(instant).split("T");
-    const minute = Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
-    return { item, key, time, minute };
-  };
-  const timed = items.filter(calendarTime).map(item => timeEntry(item, calendarTime(item)));
+  const weekTime = item => (item.kind === "OTHER" && item.startsAt) || calendarTime(item);
+  const timed = items.filter(weekTime).map(item => {
+    const start = localPoint(localInput(weekTime(item)));
+    if (item.kind !== "OTHER" || !item.startsAt || !item.dueAt) return { item, ...start };
+    const end = localPoint(localInput(item.dueAt));
+    const endMinute = end.key > start.key ? 24 * 60 : end.key === start.key ? end.minute : start.minute;
+    return { item, ...start, endMinute };
+  });
   let occurrences = [];
   let range;
   let updateVersion = 0;
@@ -917,7 +919,7 @@ async function schedulePage(epoch) {
     const sameWeek = previous?.dataset.week === weekStart;
     const previousTop = previous?.scrollTop;
     const previousLeft = previous?.scrollLeft;
-    const unscheduled = items.filter(item => !calendarTime(item) && matches(item));
+    const unscheduled = items.filter(item => !weekTime(item) && matches(item));
     const pendingOpen = $(".schedule-pending")?.open;
     const schedule = $("#schedule-week");
     schedule.innerHTML = weekCalendar(days, today, selected, byDay, courses) + (unscheduled.length
@@ -983,7 +985,7 @@ async function schedulePage(epoch) {
         case "select-day": state.selectedDay = button.dataset.day; await update(action); break;
         case "manage-weekly":
           modal("重复日程", weekly.length ? `<div class="weekly-rule-list">${weekly.map(rule => `<div class="row">
-            <div><strong>${h(rule.title)}</strong><p class="hint">${h(weeklySummary(rule))} · 至 ${h(rule.lastDate)}
+            <div><strong>${h(rule.title)}</strong><p class="hint">${h(weeklySummary(rule))} · ${rule.lastDate ? `至 ${h(rule.lastDate)}` : "持续重复"}
               ${rule.stoppedAt ? " · 已停止" : ""}</p></div>
             <button type="button" data-action="open-weekly" data-id="${h(rule.id)}">详情</button></div>`).join("")}</div>`
             : empty("暂无重复日程。可在微信 Agent 中添加。"), () => {}, "关闭");

@@ -18,6 +18,7 @@ import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -41,6 +42,10 @@ public class WeeklySchedules {
 
         public LocalDate firstOnOrAfter(LocalDate date) {
             return (date.isBefore(firstDate) ? firstDate : date).with(TemporalAdjusters.nextOrSame(day));
+        }
+
+        public boolean includesDate(LocalDate date) {
+            return lastDate == null || !date.isAfter(lastDate);
         }
     }
 
@@ -66,8 +71,8 @@ public class WeeklySchedules {
         }
         var first = input.firstDate();
         var last = input.lastDate();
-        if (first == null || last == null || first.getYear() < 1900 || last.getYear() > 9999
-            || first.with(TemporalAdjusters.nextOrSame(input.day())).isAfter(last)) {
+        if (first == null || first.getYear() < 1900 || first.getYear() > 9999
+            || (last != null && (last.getYear() > 9999 || first.with(TemporalAdjusters.nextOrSame(input.day())).isAfter(last)))) {
             throw ApiException.badRequest("请核对起止日期，范围内至少要有一次对应星期的日程。");
         }
         if (input.leadMinutes() != null && (input.leadMinutes() < 0 || input.leadMinutes() > 1440)) {
@@ -88,19 +93,24 @@ public class WeeklySchedules {
             .param(zone.getId()).param(input.leadMinutes()).param(input.leadMinutes() == null ? null : connection).update();
     }
 
-    List<Rule> list(long userId) {
+    public List<Rule> list(long userId) {
         return db.sql("SELECT * FROM weekly_schedule WHERE user_id = ? ORDER BY first_date DESC, id")
             .param(userId).query(WeeklySchedules::row).list();
+    }
+
+    public Optional<Rule> find(long userId, UUID id) {
+        return db.sql("SELECT * FROM weekly_schedule WHERE user_id = ? AND id = ?")
+            .params(userId, id).query(WeeklySchedules::row).optional();
     }
 
     public List<Rule> forReminders(long userId, UUID connection, LocalDate earliestDate, LocalDate latestDate) {
         return db.sql("""
             SELECT * FROM weekly_schedule WHERE user_id = ? AND connection_id = ? AND stopped_at IS NULL
-                AND last_date >= ? AND first_date <= ?
+                AND (last_date IS NULL OR last_date >= ?) AND first_date <= ?
             """).params(userId, connection, earliestDate, latestDate).query(WeeklySchedules::row).list();
     }
 
-    List<Occurrence> between(long userId, LocalDate from, LocalDate through) {
+    public List<Occurrence> between(long userId, LocalDate from, LocalDate through) {
         if (from.getYear() < 1900 || through.getYear() > 9999 || through.isBefore(from)
             || ChronoUnit.DAYS.between(from, through) >= 62) {
             throw ApiException.badRequest("每次可查看最多 62 天的重复日程。");
@@ -113,7 +123,7 @@ public class WeeklySchedules {
             ZoneId zone = ZoneId.of(rule.zoneId());
             LocalDate limit = windowEnd.atZone(zone).toLocalDate();
             for (LocalDate date = rule.firstOnOrAfter(windowStart.atZone(zone).toLocalDate());
-                 !date.isAfter(limit) && !date.isAfter(rule.lastDate()); date = date.plusWeeks(1)) {
+                 !date.isAfter(limit) && rule.includesDate(date); date = date.plusWeeks(1)) {
                 Instant start = rule.startOn(date);
                 if (start != null && !start.isBefore(windowStart) && start.isBefore(windowEnd)) {
                     results.add(new Occurrence(rule.id(), rule.courseId(), rule.title(), start,
@@ -126,7 +136,7 @@ public class WeeklySchedules {
     }
 
     @Transactional
-    void stop(long userId, UUID id) {
+    public void stop(long userId, UUID id) {
         db.sql("SELECT id FROM app_user WHERE id = ? FOR UPDATE").param(userId).query(Long.class).single();
         int changed = db.sql("""
             UPDATE weekly_schedule SET stopped_at = COALESCE(stopped_at, ?) WHERE user_id = ? AND id = ?

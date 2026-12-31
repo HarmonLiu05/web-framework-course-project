@@ -121,6 +121,7 @@ public class WeixinAgentWorker {
             }
             responses.add("发送「文件」查看工作区，或在网页刷新查看。");
         }
+        boolean imageReceived = false;
         for (int index = 0; index < Math.min(4, message.images().size()); index++) {
             try {
                 UUID imageId = UUID.nameUUIDFromBytes((connection.id() + ":" + message.eventId() + ":image:" + index)
@@ -130,14 +131,14 @@ public class WeixinAgentWorker {
                     return null;
                 }
                 if (agent.receiveImage(connection.userId(), connection.id(), message.sender(), imageId, contents)) {
-                    responses.add(message.text().isBlank() ? "已保存截图。可以问「截图里写了什么」，或说「帮我加到日程」。" : "已保存截图。");
+                    imageReceived = true;
                 }
             } catch (ApiException | IOException e) {
                 responses.add("截图保存失败。" + (e instanceof ApiException ? e.getMessage() : "请重新发送一张清晰的截图。"));
             }
         }
+        UUID eventId = UUID.nameUUIDFromBytes((connection.botId() + ":" + message.eventId()).getBytes(StandardCharsets.UTF_8));
         if (!message.text().isBlank()) {
-            UUID eventId = UUID.nameUUIDFromBytes((connection.botId() + ":" + message.eventId()).getBytes(StandardCharsets.UTF_8));
             AcademicAgent.FileSender fileSender = message.context().isBlank() ? null : (name, bytes) -> {
                 Receiver receiver = runners.get(connection.userId());
                 if (receiver == null || !receiver.connection().id().equals(connection.id()) || !current(connection)
@@ -159,6 +160,9 @@ public class WeixinAgentWorker {
             if (answer != null) {
                 responses.add(answer);
             }
+        } else if (imageReceived) {
+            String answer = agent.onImageMessage(connection.userId(), connection.id(), connection.sender(), eventId);
+            if (answer != null) responses.add(answer);
         }
         if (!current(connection)) {
             return null;

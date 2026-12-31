@@ -5,7 +5,7 @@ import java.util.Objects;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties("academic.ai")
-public record AiSettings(URI baseUrl, String apiKey, String chatModel, String visionModel,
+public record AiSettings(URI baseUrl, String apiKey,
                          URI embeddingBaseUrl, String embeddingApiKey, String embeddingModel, double minimumSimilarity,
                          URI agentBaseUrl, String agentApiKey, String agentChatModel) {
     public AiSettings {

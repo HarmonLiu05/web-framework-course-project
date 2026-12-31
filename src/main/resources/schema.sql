@@ -203,12 +203,13 @@ CREATE TABLE IF NOT EXISTS weekly_schedule (
     start_time TIME NOT NULL,
     duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 1 AND 1440),
     first_date DATE NOT NULL,
-    last_date DATE NOT NULL CHECK (last_date >= first_date),
+    last_date DATE CHECK (last_date >= first_date),
     zone_id VARCHAR(80) NOT NULL,
     lead_minutes INTEGER CHECK (lead_minutes BETWEEN 0 AND 1440),
     connection_id UUID,
     stopped_at TIMESTAMP WITH TIME ZONE
 );
+ALTER TABLE weekly_schedule ALTER COLUMN last_date DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS weekly_schedule_owner ON weekly_schedule(user_id);
 CREATE INDEX IF NOT EXISTS weekly_schedule_connection ON weekly_schedule(user_id, connection_id, last_date);
 

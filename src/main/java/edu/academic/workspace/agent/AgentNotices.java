@@ -90,8 +90,21 @@ class AgentNotices {
         return state(workspace).filter(value -> !value.confirmed() && value.draft() != null).map(this::decode);
     }
 
+    boolean hasDraft(Workspace workspace) {
+        return state(workspace).filter(value -> value.draft() != null).isPresent();
+    }
+
     @Transactional
-    public Pending extract(Workspace workspace, UUID image, UUID event, Draft draft, boolean retry) {
+    public void discard(Workspace workspace) {
+        lock(workspace, false);
+        db.sql("""
+            UPDATE agent_notice_state SET draft_id = NULL, draft_json = NULL
+            WHERE user_id = ? AND thread_id = ? AND connection_id = ? AND confirmed = FALSE
+            """).params(workspace.userId(), workspace.threadId(), workspace.accountKey()).update();
+    }
+
+    @Transactional
+    public Pending saveDraft(Workspace workspace, UUID image, UUID event, Draft draft) {
         lock(workspace, true);
         if (recentImage(workspace).filter(image::equals).isEmpty()) {
             throw ApiException.conflict("截图已更换或过期，请重新发送截图。");
@@ -102,7 +115,6 @@ class AgentNotices {
         var existing = pending(workspace);
         if (existing.isPresent()) {
             Pending current = existing.get();
-            if (!retry) return current;
             Draft old = current.draft();
             Draft updated = NoticeExtraction.withMissing(prefer(old.courseName(), draft.courseName()),
                 prefer(old.title(), draft.title()), prefer(old.kind(), draft.kind()), prefer(old.dueAt(), draft.dueAt()),
