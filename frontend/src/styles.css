@@ -329,44 +329,6 @@ dialog::backdrop { background: #12243584; }
   min-width: 0;
   padding: 0;
 }
-.knowledge-layout {
-  display: grid;
-  grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr);
-  align-items: start;
-  gap: 1rem;
-}
-
-.knowledge-sidebar { display: grid; gap: 1rem; min-width: 0; }
-.knowledge-sidebar #document-list .row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: start;
-}
-.knowledge-sidebar #document-list .row-title { display: block; }
-.knowledge-sidebar #document-list .row-actions { justify-content: flex-start; }
-.course-chat-threads { max-height: 15rem; overflow: auto; padding: .5rem; }
-.course-chat-threads button {
-  display: block;
-  width: 100%;
-  text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.course-chat-threads button[aria-current="true"] { background: var(--accent-light); }
-.course-chat-panel {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
-  height: max(29rem, calc(100dvh - 12rem));
-  min-width: 0;
-  overflow: hidden;
-}
-.course-chat-messages {
-  min-height: 0;
-  overflow-y: auto;
-  padding: 1rem clamp(.85rem, 4vw, 2.5rem);
-}
-
 .course-chat-messages article {
   max-width: 48rem;
   margin: 0 0 1.05rem;
@@ -387,14 +349,6 @@ dialog::backdrop { background: #12243584; }
 .markdown-content table { display: block; overflow-x: auto; border-collapse: collapse; }
 .markdown-content th, .markdown-content td { border: 1px solid var(--line); padding: .35rem .55rem; }
 .markdown-preview { max-height: 65vh; overflow: auto; }
-.course-chat-composer { border-top: 1px solid var(--line); background: var(--surface); }
-.ask-panel .course-chat-composer textarea { min-height: 2.75rem; max-height: 8rem; }
-.course-chat-composer .hint, #course-chat-status p { margin: 0; }
-
-@media (max-width: 760px) {
-  .knowledge-layout { grid-template-columns: 1fr; }
-  .course-chat-panel { grid-row: 1; height: max(27rem, calc(100dvh - 10rem)); }
-}
 @media (max-width: 1280px) {
   .week-scroll { display: none; }
   .day-agenda-mobile { display: block; }

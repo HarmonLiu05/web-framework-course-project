@@ -39,14 +39,26 @@ test("独立前端通过代理完成登录、日程、课程、资料预览和�
   await page.locator("[data-chapter]").selectOption("COMPLETED");
   await expect(page.locator("#toast")).toHaveText("章节状态已保存。");
   await action("go-knowledge").click();
+  await page.getByRole("button", { name: "梳理重点" }).click();
+  await expect(page.locator("#ask-form textarea")).toHaveValue(/复习提纲/);
+  await page.setViewportSize({ width: 390, height: 844 });
   await action("upload-file").click();
   await page.locator("[name=file]").setInputFiles({
     name: "notes.md", mimeType: "text/markdown", buffer: Buffer.from("**SQL**")
   });
   await save();
+  const search = page.locator(".kb-search input");
+  await search.fill("不存在的资料");
+  await expect(page.locator("#document-list")).toContainText("没有匹配的资料");
+  await search.fill("NOTES");
+  await page.getByRole("button", { name: /notes\.md/ }).click();
   await action("preview-markdown").click();
   await expect(page.locator("#dialog strong")).toHaveText("SQL");
   await page.locator("#dialog-close").click();
+  await page.locator(".kb-switch").getByText("历史对话").click();
+  await expect(page.locator("#course-chat-threads")).toContainText("还没有对话记录");
+  await page.locator(".kb-switch").getByText("课程问答").click();
+  await expect(page.locator("#ask-form textarea")).toHaveValue(/复习提纲/);
   await page.locator('#nav a[href="#agent"]').click();
   await page.locator("[name=source]").selectOption("custom");
   await expect(page.locator("#agent-model-fields")).toBeEnabled();

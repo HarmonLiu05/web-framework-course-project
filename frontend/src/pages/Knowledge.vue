@@ -1,27 +1,41 @@
 <script setup>
-import { shallowRef, nextTick } from "vue";
-import { onPageLoad, $, state, indexStates, h, renderMarkdown, api, jsonWrite, notify, modal, empty, tag, render } from "../workspace.js";
+import { shallowRef, nextTick, ref, computed } from "vue";
+import { onPageLoad, $, state, indexStates, h, renderMarkdown, api, jsonWrite, notify, modal, render } from "../workspace.js";
 
-function documentRow(document, base) {
-  const style = document.state === "READY" ? "good" : document.state === "FAILED" ? "late" : "";
-  const indexLabel = { UPLOADED: "建立索引", READY: "重新索引", STALE: "重新索引", FAILED: "重试索引" }[document.state];
-  const fileSize = Math.max(1, Math.ceil(document.size / 1024));
-  return `<div class="row">
-    <div class="row-body">
-      <div class="row-title">${h(document.name)}</div>
-      <div class="meta">${tag(indexStates[document.state], style)}
-        <span class="hint">${h(document.format)} · ${fileSize} KB</span>
-      </div>
-      ${document.indexError ? `<p class="hint">${h(document.indexError)}</p>` : ""}
-    </div>
-    <div class="row-actions">
-      ${indexLabel ? `<button data-action="index-file" data-id="${document.id}">${indexLabel}</button>` : ""}
-      ${document.format === "MARKDOWN" ? `<button data-action="preview-markdown" data-id="${document.id}">预览</button>` : ""}
-      <a class="button" href="${base}/documents/${document.id}/download">下载</a>
-      <button data-action="replace-file" data-id="${document.id}">替换</button>
-      <button class="danger" data-action="delete-file" data-id="${document.id}">删除</button>
-    </div>
-  </div>`;
+import { ArrowUp, BookOpen, ChevronDown, CircleHelp, FileText, FolderOpen, History,
+  Lightbulb, ListChecks, MessageSquare, Plus, Search, Sparkles, Upload } from "@lucide/vue";
+
+const library = shallowRef([]);
+const history = shallowRef([]);
+const activeThread = ref(null);
+const busy = ref(false);
+const tab = ref("files");
+const mobilePanel = ref("chat");
+const query = ref("");
+const welcome = ref(true);
+const expanded = ref(null);
+const indexLabels = { UPLOADED: "建立索引", READY: "重新索引", STALE: "重新索引", FAILED: "重试索引" };
+const prompts = [
+  [ListChecks, "梳理重点", "请梳理这门课的核心知识点，按重要程度列出复习提纲。"],
+  [Lightbulb, "举例讲解", "请用一个生活中的例子解释这个概念："],
+  [CircleHelp, "生成练习", "请出三道由浅入深的练习题，等我回答后再讲解。"]
+];
+const matches = text => text.toLowerCase().includes(query.value.trim().toLowerCase());
+const files = computed(() => library.value.filter(file => matches(file.name)));
+const chats = computed(() => history.value.filter(thread => matches(thread.title)));
+const indexed = computed(() => library.value.filter(file => file.state === "READY").length);
+function showTab(value) {
+  query.value = "";
+  tab.value = value;
+  mobilePanel.value = "library";
+}
+function suggest(text) {
+  const field = $("#ask-form textarea");
+  field.value = field.value ? field.value + "\n" + text : text;
+  field.focus();
+}
+function size(bytes) {
+  return bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + " MB" : Math.max(1, Math.ceil(bytes / 1024)) + " KB";
 }
 
 function answerMarkup(answer, base) {
@@ -95,10 +109,7 @@ onPageLoad(async () => {
   ready.value = true;
   await nextTick();
   if (epoch !== state.epoch) return;
-  const draw = () => {
-    $("#document-list").innerHTML = documents.map(document => documentRow(document, base)).join("") ||
-      empty("还没有资料。支持文本型 PDF、TXT 和 Markdown。");
-  };
+  const draw = () => { library.value = documents; };
   const refresh = async () => {
     clearTimeout(state.poll);
     try {
@@ -123,7 +134,12 @@ onPageLoad(async () => {
     const document = documents.find(entry => entry.id === id);
     try {
       switch (button.dataset.action) {
-        case "upload-file": fileEditor(base, null, embedding, refresh); break;
+        case "upload-file":
+          fileEditor(base, null, embedding, async () => {
+            showTab("files");
+            await refresh();
+          });
+          break;
         case "replace-file": fileEditor(base, document, embedding, refresh); break;
         case "preview-markdown": {
           const preview = await api(`${base}/documents/${id}/markdown`);
@@ -172,14 +188,9 @@ onPageLoad(async () => {
       <article class="course-chat-user"><strong>你</strong>${renderMarkdown(pending.question)}</article>
       <article class="course-chat-assistant"><strong>课程助手</strong><p id="course-chat-progress" class="hint" role="status">${h(pending.progress)}</p>
         <div id="course-chat-draft" class="answer-body"></div></article>`;
-    messages.innerHTML = transcript || empty("可以问课件内容，也可以接着追问例子、区别或出处。");
-    messages.scrollTop = messages.scrollHeight;
-  };
-  const drawThreads = () => {
-    const busy = Boolean(pending) || changingThread;
-    threadList.innerHTML = threads.map(thread =>
-      `<button type="button" data-chat-thread="${h(thread.id)}" aria-current="${thread.id === conversation.threadId ? "true" : "false"}" ${busy ? "disabled" : ""}>${h(thread.title)}</button>`
-    ).join("") || empty("暂无对话记录。");
+    welcome.value = !transcript;
+    messages.innerHTML = transcript;
+    nextTick(() => { messages.scrollTop = messages.scrollHeight; });
   };
   const updateComposer = () => {
     submit.disabled = !canAsk || Boolean(pending) || changingThread;
@@ -187,7 +198,9 @@ onPageLoad(async () => {
     stop.hidden = !pending;
     stop.disabled = !pending?.ready || pending.stopping;
     startChat.disabled = Boolean(pending) || changingThread;
-    drawThreads();
+    busy.value = Boolean(pending) || changingThread;
+    history.value = threads;
+    activeThread.value = conversation.threadId;
   };
   const selectChat = async thread => {
     if (pending || changingThread) return;
@@ -199,6 +212,7 @@ onPageLoad(async () => {
         : await jsonWrite("POST", base + "/chat/new");
       if (epoch !== state.epoch) return;
       conversation = next;
+      mobilePanel.value = "chat";
       form.elements.question.value = "";
       output.replaceChildren();
       drawConversation();
@@ -212,7 +226,9 @@ onPageLoad(async () => {
   startChat.onclick = () => selectChat(null);
   threadList.onclick = event => {
     const thread = event.target.closest("[data-chat-thread]");
-    if (thread && thread.dataset.chatThread !== conversation.threadId) selectChat(thread.dataset.chatThread);
+    if (!thread) return;
+    if (thread.dataset.chatThread === String(conversation.threadId)) mobilePanel.value = "chat";
+    else selectChat(thread.dataset.chatThread);
   };
   stop.onclick = async () => {
     const request = pending;
@@ -327,54 +343,110 @@ function fileEditor(base, document, embedding, refresh) {
 
 <template>
   <p v-if="!ready" class="hint" role="status">加载中…</p>
-  <template v-else>
-    <header class="page-head">
-      <div><h1>课程知识库</h1></div>
-      <div class="controls">
-        <button v-if="info" class="primary" data-action="upload-file" @click="handleAction($event)">上传资料</button>
-        <a v-else class="button primary" href="#courses">创建课程</a>
-      </div>
-    </header>
-    <section v-if="!info" class="panel">
-      <div class="panel-head"><h2>课程资料</h2></div>
-      <p class="empty">先创建课程，再上传该课程的资料。</p>
-    </section>
-    <template v-else>
-      <div class="page-filters">
-        <label>课程<select id="knowledge-course" :value="info.course.id" @change="choose">
+  <div v-else class="kb" :data-mobile="mobilePanel" @click="handleAction?.($event)">
+    <header class="kb-head">
+      <h1>课程知识库</h1>
+      <label v-if="info" class="kb-course">
+        <BookOpen /><select id="knowledge-course" aria-label="切换课程" :value="info.course.id" @change="choose">
           <option v-for="entry in info.courses" :key="entry.id" :value="entry.id">{{ entry.name }}</option>
-        </select></label>
-      </div>
-      <div class="knowledge-layout" @click="handleAction($event)">
-        <aside class="knowledge-sidebar">
-          <section class="panel">
-            <div class="panel-head"><h2>课程对话</h2><button type="button" id="new-course-chat">新对话</button></div>
-            <div id="course-chat-threads" class="course-chat-threads"></div>
-          </section>
-          <section class="panel">
-            <div class="panel-head"><h2>课程资料</h2></div>
-            <div id="document-list" aria-live="polite"></div>
-          </section>
-        </aside>
-      <section class="panel ask-panel course-chat-panel">
-        <div class="panel-head"><h2>课程助手</h2><span class="hint">{{ info.course.name }}</span></div>
-        <div id="course-chat-messages" class="course-chat-messages" role="log" aria-label="课程对话"></div>
-        <form class="panel-body form-stack course-chat-composer" id="ask-form">
-          <p v-if="!info.embedding.available" class="notice">课程知识库的向量服务尚未配置，课件检索暂不可用。</p>
-          <p v-if="info.answer.available" class="hint">答疑模型 {{ info.answer.model }}</p>
-          <p v-else class="notice">请在 <a href="#agent">微信 Agent</a> 配置对话模型。</p>
-          <label>消息<textarea name="question" required maxlength="2000" rows="2"
-            placeholder="例如，UNDO 和 REDO 有什么区别？"></textarea></label>
-          <label v-if="info.answer.available" class="check"><input type="checkbox" name="consent" required>
-            同意将消息、近期对话和相关片段发送至 {{ info.answer.provider }}，查课件时将检索问题发送至 {{ info.embedding.provider }}。</label>
-          <div class="actions">
-            <button type="submit" class="primary" id="send-course-chat" :disabled="!info.answer.available">发送</button>
-            <button type="button" id="stop-course-chat" hidden>停止生成</button>
+        </select><ChevronDown />
+      </label>
+      <a v-if="info" class="kb-manage" href="#courses">管理课程</a>
+      <button v-if="info" class="primary" data-action="upload-file"><Upload />上传资料</button>
+    </header>
+
+    <section v-if="!info" class="kb-intro kb-first">
+      <img src="../study.svg" alt="">
+      <h2>先创建一门课程</h2>
+      <p>每门课程都有独立的资料库和对话记录。</p>
+      <a class="button primary" href="#courses"><Plus />创建课程</a>
+    </section>
+
+    <template v-else>
+      <nav class="kb-switch" aria-label="知识库视图">
+        <button :aria-pressed="mobilePanel === 'chat'" @click="mobilePanel = 'chat'">课程问答</button>
+        <button :aria-pressed="mobilePanel === 'library' && tab === 'files'" @click="showTab('files')">资料 ({{ library.length }})</button>
+        <button :aria-pressed="mobilePanel === 'library' && tab === 'history'" @click="showTab('history')">历史对话</button>
+      </nav>
+      <div class="kb-grid">
+        <section class="kb-chat">
+          <header>
+            <h2><Sparkles />课程助手</h2>
+            <button type="button" id="new-course-chat"><Plus />新对话</button>
+          </header>
+          <div v-show="welcome" class="kb-intro">
+            <img src="../study.svg" alt="">
+            <h2>今天想学点什么？</h2>
+            <p>围绕「{{ info.course.name }}」提问，或从下面开始。</p>
+            <div class="kb-prompts">
+              <button v-for="[icon, label, text] in prompts" :key="label" type="button" @click="suggest(text)">
+                <component :is="icon" />{{ label }}
+              </button>
+            </div>
           </div>
-          <div id="course-chat-status" aria-live="polite"></div>
-        </form>
-      </section>
+          <div v-show="!welcome" id="course-chat-messages" class="course-chat-messages" role="log" aria-label="课程对话"></div>
+          <form id="ask-form" class="kb-form">
+            <div class="kb-box">
+              <textarea name="question" aria-label="消息" required maxlength="2000" rows="2" placeholder="输入你的问题，或粘贴一段课件内容…"></textarea>
+              <div class="kb-send">
+                <span v-if="info.answer.available">{{ info.answer.model }}</span>
+                <a v-else href="#agent">配置答疑模型</a>
+                <span class="kb-key">Shift + Enter 换行</span>
+                <button type="submit" class="primary" id="send-course-chat" :disabled="!info.answer.available" aria-label="发送"><ArrowUp /></button>
+                <button type="button" id="stop-course-chat" hidden>停止生成</button>
+              </div>
+            </div>
+            <label v-if="info.answer.available" class="check"><input type="checkbox" name="consent" required>
+              同意将消息、近期对话和相关片段发送至 {{ info.answer.provider }}，查课件时将检索问题发送至 {{ info.embedding.provider }}。</label>
+            <p v-else>配置模型后即可发送问题，资料管理可以直接使用。</p>
+            <div id="course-chat-status" aria-live="polite"></div>
+          </form>
+        </section>
+
+        <aside class="kb-library">
+          <header>
+            <button :aria-pressed="tab === 'files'" @click="showTab('files')"><FolderOpen />课程资料 <small>{{ library.length }}</small></button>
+            <button :aria-pressed="tab === 'history'" @click="showTab('history')"><History />历史对话</button>
+          </header>
+          <label class="kb-search">
+            <Search /><input type="search" v-model="query" :placeholder="tab === 'files' ? '搜索资料名称' : '搜索对话标题'" aria-label="搜索当前列表">
+          </label>
+          <div v-show="tab === 'files'" id="document-list" class="kb-list" aria-live="polite">
+            <p v-if="!files.length" class="empty">{{ query ? "没有匹配的资料。" : "还没有资料，上传第一份课件吧。" }}</p>
+            <article v-for="file in files" :key="file.id">
+              <button class="kb-file" :aria-expanded="expanded === file.id" @click="expanded = expanded === file.id ? null : file.id">
+                <span class="kb-icon" :class="file.format"><FileText /></span>
+                <span class="kb-label"><b :title="file.name">{{ file.name }}</b>
+                  <small>{{ size(file.size) }} · <span :class="file.state">{{ indexStates[file.state] }}</span></small>
+                </span>
+                <ChevronDown />
+              </button>
+              <div v-if="expanded === file.id" class="kb-tools">
+                <p v-if="file.indexError">{{ file.indexError }}</p>
+                <button v-if="file.format === 'MARKDOWN'" data-action="preview-markdown" :data-id="file.id">预览</button>
+                <a class="button" :href="'/api/courses/' + info.course.id + '/knowledge/documents/' + file.id + '/download'">下载</a>
+                <button v-if="indexLabels[file.state]" data-action="index-file" :data-id="file.id">{{ indexLabels[file.state] }}</button>
+                <button data-action="replace-file" :data-id="file.id">替换</button>
+                <button class="danger" data-action="delete-file" :data-id="file.id">删除</button>
+              </div>
+            </article>
+            <button class="kb-upload" data-action="upload-file"><Plus />添加资料</button>
+          </div>
+          <div v-show="tab === 'history'" id="course-chat-threads" class="kb-list">
+            <p v-if="!chats.length" class="empty">{{ query ? "没有匹配的对话。" : "还没有对话记录。" }}</p>
+            <button v-for="thread in chats" :key="thread.id" :data-chat-thread="thread.id" :aria-current="thread.id === activeThread" :disabled="busy">
+              <MessageSquare />{{ thread.title }}
+            </button>
+          </div>
+          <footer v-if="tab === 'files'">
+            <p v-if="info.embedding.available">{{ indexed }} / {{ library.length }} 份资料可供助手检索</p>
+            <p v-else>向量服务未配置，暂时无法检索课件。</p>
+            <small>支持 PDF、TXT、Markdown · 单份 ≤ 90 MB</small>
+          </footer>
+        </aside>
       </div>
     </template>
-  </template>
+  </div>
 </template>
+
+<style src="../knowledge.css"></style>
