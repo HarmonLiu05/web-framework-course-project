@@ -49,6 +49,41 @@ flowchart LR
 - **通用对话**。`Chat.vue` 向 `POST /api/chat/stream` 发送消息。`ChatController` 校验请求，`ChatStore` 持久化任务并组装当前会话上下文，`ChatStreams` 调用模型，通过 SSE 发送 `start`、`delta` 和终止事件。前端逐段显示回复，后端保存生成快照和终态。 [AI 对话接口契约](docs/ai-chat-api-v1.md)
 - **课程知识库**。`DocumentIndexing` 解析资料、切片并生成向量。`KnowledgeAnswers` 检索当前课程的相关片段，将片段交给模型组织回答，并校验返回的引用。这是检索增强生成（RAG）的实现。
 
+## 界面截图
+
+以下截图来自实际运行的工作台，使用演示账号、示例课程和模拟 AI 回复。
+
+### 学业概览与日程
+
+在概览中查看待办、截止事项和近期考试，在日程页按天查看详情。
+
+![学业概览中的待办事项和近期考试](docs/screenshots/overview.webp)
+
+![学业日程的按日列表和月历](docs/screenshots/schedule.webp)
+
+### 课程与知识库
+
+按课程管理章节进度，在知识库中上传、查找和预览课程资料。
+
+![课程列表和各章节的学习进度](docs/screenshots/courses.webp)
+
+![课程助手、历史对话和资料列表](docs/screenshots/knowledge.webp)
+
+### AI 对话
+
+在独立的聊天页发送消息、追问和回看历史。
+
+![包含两轮数据库索引问答的 AI 对话页](docs/screenshots/ai-chat.webp)
+
+<details>
+<summary>登录与微信 Agent</summary>
+
+![学业工作台登录界面](docs/screenshots/login.webp)
+
+![微信 Agent 的连接状态和模型配置](docs/screenshots/weixin-agent.webp)
+
+</details>
+
 ## 本地开发
 
 后端是根目录的 Spring Boot 工程，使用 JDK 21、Maven 和内嵌 H2。前端位于 `frontend/`，使用 Vue 3、Vite 和 Node.js 22.12+（推荐 24）。两个工程独立构建，前端沿用原有哈希路由、样式和本地 Markdown 资源。
